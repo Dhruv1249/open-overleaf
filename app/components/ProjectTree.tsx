@@ -158,6 +158,15 @@ function IconChecklist() {
     </svg>
   );
 }
+function IconDownloadZip() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.2} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.5 10.5v2.5h11v-2.5"/>
+      <path d="M8 2.5V9.5"/>
+      <path d="M5 6.5L8 9.5L11 6.5"/>
+    </svg>
+  );
+}
 
 // Helper: collect flat list of visible entries in tree order for Shift+click range selection
 function getVisibleEntries(
@@ -210,6 +219,7 @@ function ContextMenu({ menu, onClose, onAction }: {
   if (menu.isMulti) {
     return (
       <div className="ctx-menu" style={{ left: x, top: y }}>
+        {item("Download selected (.zip)", "batch-download-zip")}
         {item("Move selected items…", "batch-move")}
         {item("Delete selected items", "batch-delete", true)}
         <div className="ctx-menu-sep"/>
@@ -225,9 +235,12 @@ function ContextMenu({ menu, onClose, onAction }: {
           {item("New File", "new-file")}
           {item("New Folder", "new-folder")}
           {item("Upload to Folder…", "upload-to-folder")}
+          {item("Import .zip into Folder…", "import-zip-to-folder")}
+          {item("Download Folder (.zip)", "download-zip")}
           <div className="ctx-menu-sep"/>
         </>
       )}
+      {!isDir && <>{item("Download File", "download-file")}<div className="ctx-menu-sep"/></>}
       {isTex && <>{item("⊙ Set as root file", "set-root", false, true)}<div className="ctx-menu-sep"/></>}
       {item("Rename (F2)", "rename")}
       {!isDir && item("Move to…", "move")}
@@ -575,6 +588,7 @@ export default function ProjectTree({
   const [osDropActive,  setOsDropActive]  = useState(false);  // OS-file drag over panel
   const fileInputRef   = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const zipInputRef    = useRef<HTMLInputElement | null>(null);
 
   // ── Load root ──────────────────────────────────────────────────────────────
   const loadRoot = useCallback(async () => {
@@ -633,6 +647,54 @@ export default function ProjectTree({
     setCtxMenu({ entry, x: e.clientX, y: e.clientY, isMulti });
   }, [selectedPaths]);
 
+  const triggerDownloadUrl = useCallback((url: string, filename: string) => {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }, []);
+
+  const handleBatchDownloadZip = useCallback(async (paths: string[]) => {
+    if (!paths.length) return;
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/export-zip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths }),
+      });
+      if (!res.ok) throw new Error("Failed to export selected items");
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      triggerDownloadUrl(blobUrl, `${project}-selection.zip`);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+    } catch (e: any) {
+      setOpError(e.message);
+    }
+  }, [project, triggerDownloadUrl]);
+
+  const handleImportZip = useCallback(async (zipFile: File, targetDir = "") => {
+    setUploadWorking(true);
+    const form = new FormData();
+    form.append("file", zipFile);
+    if (targetDir) form.append("targetDir", targetDir);
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/import-zip`, {
+        method: "POST",
+        body: form,
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "ZIP import failed");
+      setUploadResults((data.files || []).map((p: string) => ({ path: p, ok: true })));
+      await refreshTree();
+    } catch (e: any) {
+      setUploadResults([{ path: zipFile.name, ok: false, error: e.message }]);
+    } finally {
+      setUploadWorking(false);
+    }
+  }, [project, refreshTree]);
+
   const handleCtxAction = useCallback((action: string) => {
     const entry = ctxMenu?.entry;
     if (!entry) return;
@@ -642,11 +704,26 @@ export default function ProjectTree({
     } else if (action === "batch-move") {
       setInputValue("");
       setDialog({ type: "batch-move", paths: Array.from(selectedPaths) });
+    } else if (action === "batch-download-zip") {
+      handleBatchDownloadZip(Array.from(selectedPaths));
     } else if (action === "clear-selection") {
       setSelectedPaths(new Set());
     } else if (action === "upload-to-folder") {
       folderUploadTarget.current = entry.path;
       fileInputRef.current?.click();
+    } else if (action === "import-zip-to-folder") {
+      folderUploadTarget.current = entry.path;
+      zipInputRef.current?.click();
+    } else if (action === "download-zip") {
+      triggerDownloadUrl(
+        `/api/projects/${encodeURIComponent(project)}/export-zip?subPath=${encodeURIComponent(entry.path)}`,
+        `${project}-${entry.name}.zip`
+      );
+    } else if (action === "download-file") {
+      triggerDownloadUrl(
+        `/api/projects/${encodeURIComponent(project)}/file?path=${encodeURIComponent(entry.path)}&raw=true`,
+        entry.name
+      );
     } else if (action === "rename") {
       setInlineRename({ path: entry.path, value: entry.name });
     } else if (action === "new-file") {
@@ -663,11 +740,15 @@ export default function ProjectTree({
         : entry.path;
       onSetRootFile(rel);
     }
-  }, [ctxMenu, selectedPaths, project, onSetRootFile]);
+  }, [ctxMenu, selectedPaths, project, onSetRootFile, handleBatchDownloadZip, triggerDownloadUrl]);
 
-  // ── File upload ──────────────────────────────────────────────────────────────
+  // ── File upload (auto-extracts single .zip drop/selection if chosen) ──────────
   const handleUpload = useCallback(async (fileList: FileList, targetDir = "") => {
     if (!fileList.length) return;
+    if (fileList.length === 1 && fileList[0].name.toLowerCase().endsWith(".zip")) {
+      await handleImportZip(fileList[0], targetDir);
+      return;
+    }
     setUploadWorking(true);
     const form = new FormData();
     form.append("targetDir", targetDir);
@@ -684,7 +765,7 @@ export default function ProjectTree({
     } finally {
       setUploadWorking(false);
     }
-  }, [project, refreshTree]);
+  }, [project, refreshTree, handleImportZip]);
 
   // ── Inline rename (optimistic) ─────────────────────────────────────────────
   const submitInlineRename = useCallback(async () => {
@@ -1114,7 +1195,7 @@ export default function ProjectTree({
         </button>
         {/* Separator */}
         <span style={{ width: 1, height: 12, background: "var(--rule-faint)", margin: "0 2px", display: "inline-block" }}/>
-        <button className="icon-btn" title="Upload files" disabled={uploadWorking}
+        <button className="icon-btn" title="Upload files (or .zip)" disabled={uploadWorking}
           onClick={() => { folderUploadTarget.current = ""; fileInputRef.current?.click(); }}>
           <IconUpload/>
         </button>
@@ -1122,6 +1203,15 @@ export default function ProjectTree({
           onClick={() => { folderUploadTarget.current = ""; folderInputRef.current?.click(); }}>
           <IconUploadFolder/>
         </button>
+        <a
+          className="icon-btn"
+          title="Download project (.zip)"
+          href={`/api/projects/${encodeURIComponent(project)}/export-zip?includePdf=1`}
+          download={`${project}.zip`}
+          style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", textDecoration: "none", color: "inherit" }}
+        >
+          <IconDownloadZip/>
+        </a>
         {/* Separator */}
         <span style={{ width: 1, height: 12, background: "var(--rule-faint)", margin: "0 2px", display: "inline-block" }}/>
         <button className="icon-btn" title="Refresh" onClick={refreshTree}>
@@ -1141,6 +1231,13 @@ export default function ProjectTree({
             {selectedPaths.size} items selected
           </span>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <button
+              className="btn-sm"
+              style={{ padding: "2px 8px", fontSize: "0.6875rem", background: "rgba(78,201,176,0.12)", color: "#4ec9b0", border: "1px solid rgba(78,201,176,0.3)" }}
+              onClick={() => handleBatchDownloadZip(Array.from(selectedPaths))}
+            >
+              ZIP
+            </button>
             <button
               className="btn-sm"
               style={{ padding: "2px 8px", fontSize: "0.6875rem", background: "var(--lamp-dim)", color: "var(--lamp)", border: "1px solid rgba(200,169,110,0.3)" }}
@@ -1185,6 +1282,14 @@ export default function ProjectTree({
         webkitdirectory="true" multiple
         onChange={e => {
           if (e.target.files) handleUpload(e.target.files, folderUploadTarget.current);
+          folderUploadTarget.current = "";
+          e.target.value = "";
+        }}
+      />
+      <input ref={zipInputRef} type="file" accept=".zip,application/zip" style={{ display: "none" }}
+        onChange={e => {
+          const zf = e.target.files?.[0];
+          if (zf) handleImportZip(zf, folderUploadTarget.current);
           folderUploadTarget.current = "";
           e.target.value = "";
         }}

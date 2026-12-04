@@ -35,7 +35,11 @@ export async function POST(req: NextRequest) {
 
   // ── Find compiled PDF on disk ─────────────────────────────────────────────
   const pdfName = path.basename(mainFile).replace(/\.tex$/, ".pdf");
-  const pdfPath = `/tmp/oo-compile/${project}/${pdfName}`;
+  const candidatePdfs = [
+    path.join("/tmp/oo-compile", project, pdfName),
+    path.join("/tmp/oo-compile", project, path.dirname(mainFile), pdfName),
+  ];
+  const pdfPath = candidatePdfs.find((cand) => fs.existsSync(cand)) || candidatePdfs[0];
 
   if (!fs.existsSync(pdfPath)) {
     return NextResponse.json(

@@ -7,12 +7,15 @@ import {
   ListToolsRequestSchema,
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
+  ListResourcesRequestSchema,
+  ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import * as http from "http";
+import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
 import { fileURLToPath } from "url";
-import { ensureRepoCloned } from "./lib/mcp/git.ts";
+import { ensureRepoCloned, getProjectsDir, listLocalFilesRecursively, resolveSafePath, syncFromRemote } from "./lib/mcp/git.ts";
 import { allToolDefinitions, executeTool } from "./lib/mcp/registry.ts";
 import { promptDefinitions, handleGetPrompt } from "./lib/mcp/prompts.ts";
 
@@ -25,16 +28,42 @@ export async function executeMCPTool(name: string, toolArguments: Record<string,
   return await executeTool(name, toolArguments || {});
 }
 
+function getResourceMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  const map: Record<string, string> = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+    ".tex": "text/x-tex",
+    ".bib": "text/x-bibtex",
+    ".cls": "text/x-tex",
+    ".sty": "text/x-tex",
+    ".log": "text/plain",
+    ".md": "text/markdown",
+    ".json": "application/json",
+  };
+  return map[ext] || "application/octet-stream";
+}
+
+function isBinaryMime(mimeType: string): boolean {
+  return mimeType === "application/pdf" || mimeType.startsWith("image/") || mimeType === "application/octet-stream";
+}
+
 /**
- * Instantiates and configures the MCP Server instance with tools and prompts.
+ * Instantiates and configures the MCP Server instance with tools, prompts, and resources.
  */
 export function createMCPServer(): Server {
   const serverInstance = new Server(
-    { name: "open-overleaf-mcp-server", version: "2.1.0" },
+    { name: "open-overleaf-mcp-server", version: "2.2.0" },
     {
       capabilities: {
         tools: {},
         prompts: {},
+        resources: {},
       },
     }
   );
@@ -56,10 +85,86 @@ export function createMCPServer(): Server {
     return handleGetPrompt(name, promptArgs);
   });
 
+  serverInstance.setRequestHandler(ListResourcesRequestSchema, async () => {
+    const projectsDir = getProjectsDir();
+    const resources: Array<{ uri: string; name: string; mimeType: string; description?: string }> = [];
+
+    if (fs.existsSync(projectsDir)) {
+      const projects = fs.readdirSync(projectsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+        .map((d) => d.name);
+
+      for (const proj of projects) {
+        const files = listLocalFilesRecursively(path.join(projectsDir, proj), "");
+        for (const f of files) {
+          if (f.isDirectory) continue;
+          resources.push({
+            uri: `overleaf://${encodeURIComponent(proj)}/${f.path}`,
+            name: `${proj}/${f.path}`,
+            mimeType: getResourceMimeType(f.path),
+          });
+        }
+        const compileDir = path.join("/tmp/oo-compile", proj);
+        if (fs.existsSync(compileDir)) {
+          for (const entry of fs.readdirSync(compileDir)) {
+            if (entry.toLowerCase().endsWith(".pdf")) {
+              resources.push({
+                uri: `overleaf://${encodeURIComponent(proj)}/.compiled/${entry}`,
+                name: `${proj}/.compiled/${entry}`,
+                mimeType: "application/pdf",
+                description: "Compiled PDF output",
+              });
+            }
+          }
+        }
+      }
+    }
+
+    return { resources };
+  });
+
+  serverInstance.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const uri = request.params.uri;
+    if (!uri.startsWith("overleaf://")) {
+      throw new Error(`Unsupported resource URI scheme: ${uri}`);
+    }
+    const remainder = uri.slice("overleaf://".length);
+    const slashIdx = remainder.indexOf("/");
+    if (slashIdx === -1) {
+      throw new Error(`Invalid resource URI: ${uri}`);
+    }
+    const projectName = decodeURIComponent(remainder.slice(0, slashIdx));
+    const relPath = remainder.slice(slashIdx + 1);
+
+    let targetPath: string;
+    if (relPath.startsWith(".compiled/")) {
+      const pdfName = path.basename(relPath.slice(".compiled/".length));
+      resolveSafePath(projectName, ".");
+      targetPath = path.join("/tmp/oo-compile", projectName, pdfName);
+    } else {
+      targetPath = resolveSafePath(projectName, relPath);
+    }
+
+    if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+      throw new Error(`Resource not found: ${uri}`);
+    }
+
+    const mimeType = getResourceMimeType(targetPath);
+    if (isBinaryMime(mimeType)) {
+      const blob = fs.readFileSync(targetPath).toString("base64");
+      return { contents: [{ uri, mimeType, blob }] };
+    }
+    const text = fs.readFileSync(targetPath, "utf-8");
+    return { contents: [{ uri, mimeType, text }] };
+  });
+
   serverInstance.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: toolArguments } = request.params;
     try {
       const resultData = await executeMCPTool(name, toolArguments || {});
+      if (resultData && Array.isArray(resultData._mcpContent)) {
+        return { content: resultData._mcpContent };
+      }
       return { content: [{ type: "text", text: JSON.stringify(resultData) }] };
     } catch (handlerError: any) {
       return {
@@ -147,8 +252,14 @@ export async function handleHttpRequest(
       try {
         const parsedBody = JSON.parse(requestBodyRaw);
         const resultData = await executeMCPTool(parsedBody.tool, parsedBody.arguments || {});
+        const sanitized = resultData && typeof resultData === "object" && "_mcpContent" in resultData
+          ? (() => {
+              const { _mcpContent, ...rest } = resultData;
+              return rest;
+            })()
+          : resultData;
         response.writeHead(200, { "Content-Type": "application/json" });
-        response.end(JSON.stringify({ success: true, result: resultData }));
+        response.end(JSON.stringify({ success: true, result: sanitized }));
       } catch (postError: any) {
         response.writeHead(400, { "Content-Type": "application/json" });
         response.end(JSON.stringify({ success: false, error: postError.message }));
@@ -225,6 +336,28 @@ export async function handleHttpRequest(
   response.end(JSON.stringify({ error: "Endpoint not found" }));
 }
 
+function startBackgroundRemoteSync(): void {
+  const intervalMs = parseInt(process.env.GIT_SYNC_INTERVAL_MS || "30000", 10);
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+
+  let running = false;
+  const timer = setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      const res = await syncFromRemote();
+      if (res.changed) {
+        console.log(`[MCP Git AutoSync] ${res.message}`);
+      }
+    } catch {
+      // Background sync failures are non-fatal
+    } finally {
+      running = false;
+    }
+  }, intervalMs);
+  if (typeof timer.unref === "function") timer.unref();
+}
+
 /**
  * Main application entrypoint — ensures the repo is cloned before starting Stdio or HTTP transports.
  */
@@ -237,6 +370,8 @@ async function startServer(): Promise<void> {
     await stdioServerInstance.connect(stdioTransport);
     return;
   }
+
+  startBackgroundRemoteSync();
 
   const httpServerInstance = http.createServer((request, response) => {
     handleHttpRequest(request, response);

@@ -46,10 +46,49 @@ async function verifySessionJwt(token: string, secret: string): Promise<boolean>
   }
 }
 
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Verifies any valid MCP Bearer token matching lib/session.ts and lib/mcp-auth.ts
+ * using Edge-compatible Web Crypto APIs.
+ */
+async function verifyMcpBearerToken(bearerToken: string): Promise<boolean> {
+  if (!bearerToken) return false;
+
+  const explicitToken = (process.env.OVERLEAF_MCP_TOKEN ?? "").trim();
+  if (explicitToken && bearerToken === explicitToken) return true;
+
+  const mcpSecret = (process.env.OVERLEAF_MCP_SECRET ?? "").trim();
+  const sessionSecret = (process.env.SESSION_SECRET ?? "").trim();
+
+  if (mcpSecret && bearerToken === mcpSecret) return true;
+  if (sessionSecret && bearerToken === sessionSecret) return true;
+
+  if (mcpSecret && bearerToken === await sha256Hex(mcpSecret)) return true;
+  if (sessionSecret && bearerToken === await sha256Hex(sessionSecret)) return true;
+
+  const secretString = mcpSecret || sessionSecret || "open_overleaf_mcp_secret";
+  let ghTokenHash = (process.env.GITHUB_TOKEN_HASH ?? "").trim();
+  if (!ghTokenHash) {
+    const rawSecret = process.env.GITHUB_CLIENT_SECRET || "default_gh_token";
+    ghTokenHash = await sha256Hex(rawSecret);
+  }
+  const repoName = process.env.GITHUB_SINGLE_REPO_NAME || "overleaf-projects";
+  const effectiveToken = await sha256Hex(`${secretString}:${ghTokenHash}:${repoName}`);
+  return bearerToken === effectiveToken;
+}
+
 /**
  * Edge middleware with two auth paths:
  *   1. Browser session — oo_session cookie verified as HMAC-SHA256 JWT.
- *   2. MCP / internal — Bearer token matched against OVERLEAF_MCP_TOKEN.
+ *   2. MCP / internal — Bearer token verified against all accepted MCP token forms.
+ * Also allows /api/transfer/* and /api/webhooks/github to handle their own HMAC signatures.
  */
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
@@ -57,15 +96,13 @@ export async function middleware(request: NextRequest) {
   if (
     pathname.startsWith("/_next") ||
     pathname.startsWith("/static") ||
-    pathname.includes(".") ||
-    pathname === "/favicon.ico"
+    pathname === "/favicon.ico" ||
+    (!pathname.startsWith("/api/") && pathname.includes("."))
   ) {
     return NextResponse.next();
   }
 
   const sessionSecret = process.env.SESSION_SECRET ?? "";
-  const mcpToken = (process.env.OVERLEAF_MCP_TOKEN ?? "").trim();
-
   let authenticated = false;
 
   const sessionCookie = request.cookies.get("oo_session")?.value;
@@ -73,10 +110,16 @@ export async function middleware(request: NextRequest) {
     authenticated = await verifySessionJwt(sessionCookie, sessionSecret);
   }
 
-  if (!authenticated && mcpToken) {
+  if (!authenticated) {
     const authHeader = (request.headers.get("authorization") ?? "").trim();
     if (authHeader.startsWith("Bearer ")) {
-      authenticated = authHeader.slice(7).trim() === mcpToken;
+      const bearer = authHeader.slice(7).trim();
+      if (sessionSecret) {
+        authenticated = await verifySessionJwt(bearer, sessionSecret);
+      }
+      if (!authenticated) {
+        authenticated = await verifyMcpBearerToken(bearer);
+      }
     }
   }
 
@@ -86,7 +129,9 @@ export async function middleware(request: NextRequest) {
     pathname === "/api/auth/github/callback" ||
     pathname === "/api/auth/session" ||
     pathname === "/api/auth/logout" ||
-    pathname.startsWith("/api/mcp");
+    pathname.startsWith("/api/mcp") ||
+    pathname.startsWith("/api/transfer") ||
+    pathname === "/api/webhooks/github";
 
   if (!authenticated) {
     if (isPublicRoute) return NextResponse.next();

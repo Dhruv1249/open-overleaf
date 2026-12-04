@@ -1,6 +1,7 @@
 import { NextResponse, NextRequest } from "next/server";
-import { listProjects, resolveSafeProjectPath, commitPullAndPush } from "@/lib/git";
+import { listProjects, resolveSafeProjectPath, commitPullAndPush, getRepoRoot } from "@/lib/git";
 import { requireSession } from "@/lib/session";
+import { readProjectSettings, writeProjectSettings } from "@/lib/project-settings";
 import fs from "fs";
 import path from "path";
 
@@ -9,16 +10,9 @@ export async function GET(req: Request) {
     const authResult = requireSession(req);
     if ("error" in authResult) return authResult.error;
 
+    const repoRoot = getRepoRoot();
     const projects = listProjects().map((name) => {
-      const settingsPath = path.join(resolveSafeProjectPath(name, ".overleaf.json"));
-      let manifest: object | null = null;
-      try {
-        if (fs.existsSync(settingsPath)) {
-          manifest = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
-        }
-      } catch {
-        manifest = null;
-      }
+      const manifest = readProjectSettings(name, repoRoot);
       return { name, manifest };
     });
 
@@ -49,23 +43,23 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: `Project "${safeName}" already exists.` }, { status: 409 });
     }
 
-    const manifest = {
-      name: safeName,
-      description,
-      branch: process.env.DEFAULT_BRANCH || "main",
-      compiler: "xelatex",
-      bibliography: "biber",
-      autoCompileMode: "debounced",
-      debounceSeconds: 2,
-    };
-
-    const manifestPath = path.join(projectPath, ".open-overleaf", "project.json");
     const gitkeepPath = path.join(projectPath, ".gitkeep");
+    const repoRoot = getRepoRoot();
 
     await commitPullAndPush(`feat: create project ${safeName}`, () => {
       fs.mkdirSync(projectPath, { recursive: true });
-      fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
-      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf-8");
+      writeProjectSettings(
+        safeName,
+        {
+          description,
+          branch: process.env.DEFAULT_BRANCH || "main",
+          engine: "auto",
+          mode: "debounced",
+          autoSaveSeconds: 3,
+          mainFile: "main.tex",
+        },
+        repoRoot
+      );
       fs.writeFileSync(gitkeepPath, "", "utf-8");
     });
 

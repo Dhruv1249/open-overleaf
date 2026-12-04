@@ -108,10 +108,26 @@ function DragHandleRow({ onDrag }: { onDrag: (dy: number) => void }) {
 
 function clamp(v: number, min: number, max: number) { return Math.max(min, Math.min(max, v)); }
 
-type SaveState    = "idle" | "saving" | "saved" | "error";
-type CompileState = "idle" | "syncing" | "compiling" | "success" | "error";
-type CompileMode  = "manual" | "debounced" | "live" | "interval";
-type Engine       = "auto" | "xelatex" | "pdflatex" | "lualatex" | "latexmk";
+type SaveState         = "idle" | "saving" | "saved" | "error";
+type SettingsSaveState = "idle" | "saving" | "saved" | "error";
+type CompileState      = "idle" | "syncing" | "compiling" | "success" | "error";
+type CompileMode       = "manual" | "debounced" | "live" | "interval";
+type Engine            = "auto" | "xelatex" | "pdflatex" | "lualatex" | "latexmk";
+
+interface DiagnosticEntry {
+  file?: string;
+  line?: number;
+  type?: string;
+  message: string;
+  detail?: string;
+}
+
+interface OutputArtifact {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
 
 const RAIL_KEY      = "oo-rail-width";
 const PREVIEW_KEY   = "oo-preview-width";
@@ -125,6 +141,9 @@ const DEFAULT_SETTINGS = {
   autoSaveSeconds: 3,
   compileTarget:   "current"   as "current" | "root",
   rootFile:        null        as string | null,
+  shellEscape:     false,
+  haltOnError:     false,
+  draftMode:       false,
 };
 
 
@@ -135,12 +154,18 @@ function PdfPanel({
   pdfKey,
   compileState,
   compileLog,
+  resolvedEngine,
+  diagnostics,
   errorCount,
   warningCount,
   onManualCompile,
+  onStopCompile,
+  onClearCache,
   onDownload,
+  onJumpToLocation,
   width,
   settings,
+  settingsSaveState,
   onSettingsChange,
   isVisibleOnTablet,
 }: {
@@ -149,13 +174,19 @@ function PdfPanel({
   pdfKey: number;
   compileState: CompileState;
   compileLog: string;
+  resolvedEngine: string | null;
+  diagnostics: { errors: DiagnosticEntry[]; warnings: DiagnosticEntry[] };
   errorCount: number;
   warningCount: number;
-  onManualCompile: () => void;
+  onManualCompile: (cleanFirst?: boolean) => void;
+  onStopCompile: () => void;
+  onClearCache: () => void;
   onDownload: () => void;
+  onJumpToLocation: (file: string | undefined, line: number | undefined) => void;
   width: number;
   settings: typeof DEFAULT_SETTINGS;
-  onSettingsChange: (s: typeof DEFAULT_SETTINGS) => void;
+  settingsSaveState: SettingsSaveState;
+  onSettingsChange: (s: typeof DEFAULT_SETTINGS, immediate?: boolean) => void;
   isVisibleOnTablet?: boolean;
 }) {
   const relMf = mainFile ? ((project && mainFile.startsWith(`${project}/`)) ? mainFile.slice(project.length + 1) : mainFile) : null;
@@ -194,6 +225,53 @@ function PdfPanel({
   const [lastSynced,     setLastSynced]     = React.useState<Date | null>(null);
   const [copiedError,    setCopiedError]    = React.useState(false);
   const [copiedWarning,  setCopiedWarning]  = React.useState(false);
+  const [compileMenuOpen, setCompileMenuOpen] = React.useState(false);
+  const [logsDrawerOpen,  setLogsDrawerOpen]  = React.useState(false);
+  const [logsTab,         setLogsTab]         = React.useState<"issues" | "raw" | "outputs">("issues");
+  const [logSearch,       setLogSearch]       = React.useState("");
+  const [outputFiles,     setOutputFiles]     = React.useState<OutputArtifact[]>([]);
+  const [wordCountResult, setWordCountResult] = React.useState<any>(null);
+  const [wordCountLoading, setWordCountLoading] = React.useState(false);
+
+  const loadOutputFiles = React.useCallback(async () => {
+    if (!project) return;
+    try {
+      const r = await fetch(`/api/projects/${encodeURIComponent(project)}/output-files`);
+      const d = await r.json();
+      if (d.ok) setOutputFiles(d.files || []);
+    } catch {}
+  }, [project]);
+
+  React.useEffect(() => {
+    if (logsDrawerOpen && logsTab === "outputs") {
+      loadOutputFiles();
+    }
+  }, [logsDrawerOpen, logsTab, pdfKey, loadOutputFiles]);
+
+  React.useEffect(() => {
+    if (compileState === "error") {
+      setLogsDrawerOpen(true);
+      setLogsTab(diagnostics.errors.length > 0 ? "issues" : "raw");
+    }
+  }, [compileState, diagnostics.errors.length]);
+
+  const runWordCount = React.useCallback(async () => {
+    if (!project || wordCountLoading) return;
+    setWordCountLoading(true);
+    try {
+      const r = await fetch(`/api/projects/${encodeURIComponent(project)}/wordcount`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mainFile: targetFile || "main.tex" }),
+      });
+      const d = await r.json();
+      setWordCountResult(d);
+    } catch (e: any) {
+      setWordCountResult({ ok: false, error: e.message });
+    } finally {
+      setWordCountLoading(false);
+    }
+  }, [project, targetFile, wordCountLoading]);
 
   React.useEffect(() => {
     fetch("/api/auth/google/status")
@@ -270,32 +348,111 @@ function PdfPanel({
           : "var(--lamp)",
         }}>
           {spinning ? "⟳ compiling…"
-           : compileState === "success" ? `✓ ${errorCount}e ${warningCount}w`
+           : compileState === "success" ? `✓ ${resolvedEngine ? `${resolvedEngine} · ` : ""}${errorCount}e ${warningCount}w`
            : compileState === "error"   ? `✗ ${errorCount} error${errorCount !== 1 ? "s" : ""}`
            : "auto"}
         </span>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, marginLeft: "auto", flexShrink: 0 }}>
-          {/* Compile button — prominent */}
+        <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto", flexShrink: 0, position: "relative" }}>
+          {spinning ? (
+            <button
+              onClick={onStopCompile}
+              title="Stop running compilation"
+              style={{
+                display: "flex", alignItems: "center", gap: 5,
+                padding: "6px 12px",
+                background: "rgba(200,80,80,0.18)",
+                border: "1px solid rgba(200,80,80,0.45)",
+                borderRadius: "var(--r-sm)",
+                color: "var(--ink-danger)",
+                fontFamily: "var(--font-ui)", fontWeight: 600, fontSize: "0.8125rem",
+                cursor: "pointer", whiteSpace: "nowrap",
+              }}
+            >
+              ■ Stop
+            </button>
+          ) : (
+            <div style={{ display: "flex", alignItems: "stretch", position: "relative" }}>
+              <button
+                onClick={() => onManualCompile(false)}
+                disabled={!project || !mainFile}
+                style={{
+                  display: "flex", alignItems: "center", gap: 6,
+                  padding: "6px 11px",
+                  background: "rgba(200,169,110,0.16)",
+                  border: "1px solid rgba(200,169,110,0.4)",
+                  borderRight: "none",
+                  borderRadius: "var(--r-sm) 0 0 var(--r-sm)",
+                  color: "var(--lamp)",
+                  fontFamily: "var(--font-ui)", fontWeight: 600, fontSize: "0.8125rem",
+                  cursor: !project || !mainFile ? "not-allowed" : "pointer",
+                  opacity: !project || !mainFile ? 0.45 : 1,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <span>▶</span>
+                Compile
+              </button>
+              <button
+                onClick={() => setCompileMenuOpen((v) => !v)}
+                disabled={!project || !mainFile}
+                title="Compile options (Recompile from scratch, Clear cache, Word count)"
+                style={{
+                  padding: "6px 6px",
+                  background: "rgba(200,169,110,0.16)",
+                  border: "1px solid rgba(200,169,110,0.4)",
+                  borderRadius: "0 var(--r-sm) var(--r-sm) 0",
+                  color: "var(--lamp)",
+                  fontSize: "0.6875rem",
+                  cursor: !project || !mainFile ? "not-allowed" : "pointer",
+                  opacity: !project || !mainFile ? 0.45 : 1,
+                }}
+              >
+                ▾
+              </button>
+              {compileMenuOpen && (
+                <div
+                  className="ctx-menu"
+                  style={{ position: "absolute", top: "calc(100% + 4px)", right: 0, minWidth: 190, zIndex: 100 }}
+                  onMouseLeave={() => setCompileMenuOpen(false)}
+                >
+                  <div className="ctx-menu-item" onClick={() => { setCompileMenuOpen(false); onManualCompile(false); }}>
+                    ▶ Recompile (Incremental)
+                  </div>
+                  <div className="ctx-menu-item" style={{ color: "var(--lamp)" }} onClick={() => { setCompileMenuOpen(false); onManualCompile(true); }}>
+                    ↻ Recompile from Scratch
+                  </div>
+                  <div className="ctx-menu-item" onClick={() => { setCompileMenuOpen(false); onClearCache(); }}>
+                    🧹 Clear Build Cache
+                  </div>
+                  <div className="ctx-menu-sep" />
+                  <div className="ctx-menu-item" onClick={() => { setCompileMenuOpen(false); runWordCount(); }}>
+                    ∑ Word Count
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Logs toggle */}
           <button
-            onClick={onManualCompile}
-            disabled={!project || !mainFile || spinning}
+            onClick={() => setLogsDrawerOpen((v) => !v)}
+            disabled={!project}
+            title="Toggle Logs, Diagnostics & Output Files"
             style={{
-              display: "flex", alignItems: "center", gap: 6,
-              padding: "6px 14px",
-              background: spinning ? "rgba(200,169,110,0.08)" : "rgba(200,169,110,0.16)",
-              border: "1px solid rgba(200,169,110,0.4)",
+              display: "flex", alignItems: "center", gap: 4,
+              padding: "6px 9px",
+              background: logsDrawerOpen ? "rgba(200,169,110,0.18)" : "transparent",
+              border: `1px solid ${logsDrawerOpen ? "rgba(200,169,110,0.4)" : "var(--rule-soft)"}`,
               borderRadius: "var(--r-sm)",
-              color: "var(--lamp)",
-              fontFamily: "var(--font-ui)", fontWeight: 600, fontSize: "0.8125rem",
-              cursor: !project || !mainFile || spinning ? "not-allowed" : "pointer",
-              opacity: !project || !mainFile ? 0.45 : 1,
-              transition: "background 0.15s ease, opacity 0.15s ease",
+              color: compileState === "error" ? "var(--ink-danger)" : logsDrawerOpen ? "var(--lamp)" : "var(--quill-secondary)",
+              fontFamily: "var(--font-ui)", fontWeight: 600, fontSize: "0.75rem",
+              cursor: !project ? "not-allowed" : "pointer",
+              opacity: !project ? 0.45 : 1,
               whiteSpace: "nowrap",
             }}
           >
-            <span>{spinning ? "⟳" : "▶"}</span>
-            {spinning ? "Compiling…" : "Compile"}
+            Logs
           </button>
 
           {/* Download */}
@@ -470,121 +627,233 @@ function PdfPanel({
         )}
       </div>
 
-      {/* Error/Log panel — shown automatically on error, no button click needed */}
-      {compileState === "error" && compileLog && (
+      {/* Word count result bar */}
+      {wordCountResult && (
         <div style={{
-          borderTop: "2px solid var(--ink-danger)",
-          background: "rgba(180,40,40,0.07)",
+          display: "flex", alignItems: "center", justifyContent: "space-between",
+          padding: "5px 12px", borderTop: "1px solid var(--rule-soft)",
+          background: "var(--ink-raised)", fontSize: "0.75rem", fontFamily: "var(--font-mono)",
+          color: wordCountResult.ok ? "var(--quill-secondary)" : "var(--ink-danger)",
+        }}>
+          <span>
+            {wordCountResult.ok
+              ? `∑ ${wordCountResult.totalWords} words (${wordCountResult.method}${wordCountResult.wordsInHeaders !== undefined ? ` · ${wordCountResult.wordsInHeaders} headers · ${wordCountResult.wordsInCaptions} captions` : ""})`
+              : `Word count failed: ${wordCountResult.error}`}
+          </span>
+          <button onClick={() => setWordCountResult(null)} style={{ background: "none", border: "none", color: "var(--quill-muted)", cursor: "pointer" }}>✕</button>
+        </div>
+      )}
+
+      {/* Overleaf-style Logs, Diagnostics & Output Files drawer */}
+      {logsDrawerOpen && (
+        <div style={{
+          borderTop: compileState === "error" ? "2px solid var(--ink-danger)" : "1px solid var(--rule-standard)",
+          background: compileState === "error" ? "rgba(180,40,40,0.06)" : "var(--ink-raised)",
           flexShrink: 0,
-          maxHeight: 220,
+          height: 240,
           display: "flex",
           flexDirection: "column",
         }}>
           <div style={{
-            padding: "5px 10px",
-            borderBottom: "1px solid rgba(180,40,40,0.2)",
+            padding: "4px 10px",
+            borderBottom: "1px solid var(--rule-faint)",
             flexShrink: 0,
             display: "flex",
             alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
+            gap: 6,
           }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--ink-danger)" }}>
-                ✗ Compile errors
-              </span>
-              <span style={{ fontSize: "0.6875rem", color: "var(--quill-muted)", fontFamily: "var(--font-mono)" }}>
-                scroll to see full log
-              </span>
+            {(["issues", "raw", "outputs"] as const).map((tab) => (
+              <button
+                key={tab}
+                onClick={() => setLogsTab(tab)}
+                style={{
+                  background: logsTab === tab ? "rgba(200,169,110,0.16)" : "transparent",
+                  border: "none",
+                  borderRadius: "var(--r-xs)",
+                  padding: "3px 8px",
+                  fontSize: "0.6875rem",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  color: logsTab === tab ? "var(--lamp)" : "var(--quill-muted)",
+                }}
+              >
+                {tab === "issues"
+                  ? `Issues (${errorCount}e / ${warningCount}w)`
+                  : tab === "raw"
+                    ? "Raw Log"
+                    : `Output Files (${outputFiles.length})`}
+              </button>
+            ))}
+            <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
+              {logsTab === "raw" && (
+                <>
+                  <input
+                    type="text"
+                    placeholder="Filter log…"
+                    value={logSearch}
+                    onChange={(e) => setLogSearch(e.target.value)}
+                    style={{
+                      width: 110, padding: "2px 6px", fontSize: "0.6875rem",
+                      background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
+                      borderRadius: "var(--r-xs)", color: "var(--quill-primary)",
+                      fontFamily: "var(--font-mono)", outline: "none",
+                    }}
+                  />
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(compileLog);
+                      setCopiedError(true);
+                      setTimeout(() => setCopiedError(false), 1500);
+                    }}
+                    className="btn-sm"
+                    style={{ fontSize: "0.65rem", padding: "2px 7px" }}
+                  >
+                    {copiedError ? "Copied!" : "Copy"}
+                  </button>
+                </>
+              )}
+              {logsTab === "issues" && warningCount > 0 && (
+                <button
+                  onClick={() => {
+                    const warningsText = compileLog.split("\n").filter((l: string) => l.toLowerCase().includes("warning")).join("\n");
+                    navigator.clipboard.writeText(warningsText);
+                    setCopiedWarning(true);
+                    setTimeout(() => setCopiedWarning(false), 1500);
+                  }}
+                  className="btn-sm"
+                  style={{ fontSize: "0.65rem", padding: "2px 7px" }}
+                >
+                  {copiedWarning ? "Copied!" : "Copy Warnings"}
+                </button>
+              )}
+              <button
+                onClick={() => setLogsDrawerOpen(false)}
+                style={{ background: "none", border: "none", color: "var(--quill-muted)", cursor: "pointer", fontSize: "0.875rem" }}
+                title="Close Logs"
+              >
+                ✕
+              </button>
             </div>
-            <button
-              onClick={() => {
-                navigator.clipboard.writeText(compileLog);
-                setCopiedError(true);
-                setTimeout(() => setCopiedError(false), 1500);
-              }}
-              className="btn-sm"
-              style={{
-                fontSize: "0.65rem",
-                padding: "2px 8px",
-                background: "rgba(180,40,40,0.15)",
-                color: "#f87171",
-                border: "1px solid rgba(180,40,40,0.3)",
-                borderRadius: "var(--r-xs)",
-                cursor: "pointer",
-              }}
-            >
-              {copiedError ? "Copied!" : "Copy Log"}
-            </button>
           </div>
-          <pre style={{
-            flex: 1, overflow: "auto", margin: 0, padding: "8px 10px",
-            fontSize: "0.6875rem", lineHeight: 1.6,
-            fontFamily: "var(--font-mono)", color: "#f87171",
-            whiteSpace: "pre-wrap", wordBreak: "break-all",
-          }}>
-            {compileLog}
-          </pre>
-        </div>
-      )}
 
-      {/* Warning log — collapsed, shown on success if warnings > 0 */}
-      {compileState === "success" && warningCount > 0 && (
-        <details style={{ borderTop: "1px solid var(--rule-soft)", flexShrink: 0, background: "var(--ink-raised)" }}>
-          <summary style={{
-            padding: "4px 10px",
-            fontSize: "0.6875rem",
-            cursor: "pointer",
-            color: "var(--lamp)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}>
-            <span>{warningCount} warning{warningCount !== 1 ? "s" : ""} — click to expand</span>
-            <button
-              onClick={(e) => {
-                e.stopPropagation(); // Prevent toggling the details disclosure
-                const warningsText = compileLog.split("\n").filter((l: string) => l.toLowerCase().includes("warning")).join("\n");
-                navigator.clipboard.writeText(warningsText);
-                setCopiedWarning(true);
-                setTimeout(() => setCopiedWarning(false), 1500);
-              }}
-              className="btn-sm"
-              style={{
-                fontSize: "0.65rem",
-                padding: "2px 8px",
-                background: "var(--lamp-dim)",
-                color: "var(--lamp)",
-                border: "1px solid var(--rule-soft)",
-                borderRadius: "var(--r-xs)",
-                cursor: "pointer",
-                marginLeft: 10,
-              }}
-            >
-              {copiedWarning ? "Copied!" : "Copy Warnings"}
-            </button>
-          </summary>
-          <pre style={{
-            margin: 0, padding: "6px 10px", maxHeight: 120, overflow: "auto",
-            fontSize: "0.6875rem", fontFamily: "var(--font-mono)", color: "var(--lamp)",
-            whiteSpace: "pre-wrap", wordBreak: "break-all",
-          }}>
-            {compileLog.split("\n").filter((l: string) => l.toLowerCase().includes("warning")).join("\n")}
-          </pre>
-        </details>
+          <div style={{ flex: 1, overflow: "auto", padding: "6px 10px" }}>
+            {logsTab === "issues" && (
+              diagnostics.errors.length === 0 && diagnostics.warnings.length === 0 ? (
+                <div style={{ fontSize: "0.75rem", color: "var(--quill-muted)", padding: 8 }}>
+                  {compileLog ? "No errors or warnings detected in last compile." : "Compile the project to view diagnostics."}
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  {diagnostics.errors.map((err, idx) => (
+                    <button
+                      key={`err-${idx}`}
+                      onClick={() => onJumpToLocation(err.file, err.line)}
+                      style={{
+                        textAlign: "left",
+                        padding: "5px 8px",
+                        borderRadius: "var(--r-xs)",
+                        background: "rgba(180,40,40,0.14)",
+                        border: "1px solid rgba(180,40,40,0.3)",
+                        color: "#fca5a5",
+                        fontFamily: "var(--font-mono)",
+                        fontSize: "0.6875rem",
+                        cursor: err.file || err.line ? "pointer" : "default",
+                      }}
+                    >
+                      <strong>✗ {err.file || mainFile}{err.line ? `:${err.line}` : ""}</strong> — {err.message}
+                      {err.detail && <div style={{ opacity: 0.75, marginTop: 2 }}>{err.detail}</div>}
+                    </button>
+                  ))}
+                  {diagnostics.warnings.map((warn, idx) => (
+                    <button
+                      key={`warn-${idx}`}
+                      onClick={() => onJumpToLocation(warn.file, warn.line)}
+                      style={{
+                        textAlign: "left",
+                        padding: "4px 8px",
+                        borderRadius: "var(--r-xs)",
+                        background: "rgba(200,169,110,0.08)",
+                        border: "1px solid rgba(200,169,110,0.2)",
+                        color: "var(--lamp)",
+                        fontFamily: "var(--font-mono)",
+                        fontSize: "0.6875rem",
+                        cursor: warn.file || warn.line ? "pointer" : "default",
+                      }}
+                    >
+                      <strong>⚠ {warn.file || mainFile}{warn.line ? `:${warn.line}` : ""}</strong> — {warn.message}
+                    </button>
+                  ))}
+                </div>
+              )
+            )}
+
+            {logsTab === "raw" && (
+              <pre style={{
+                margin: 0, fontSize: "0.6875rem", lineHeight: 1.55,
+                fontFamily: "var(--font-mono)", color: compileState === "error" ? "#fca5a5" : "var(--quill-secondary)",
+                whiteSpace: "pre-wrap", wordBreak: "break-all",
+              }}>
+                {(logSearch.trim()
+                  ? compileLog.split("\n").filter((l) => l.toLowerCase().includes(logSearch.toLowerCase())).join("\n")
+                  : compileLog) || "No compilation log available yet."}
+              </pre>
+            )}
+
+            {logsTab === "outputs" && (
+              outputFiles.length === 0 ? (
+                <div style={{ fontSize: "0.75rem", color: "var(--quill-muted)", padding: 8 }}>
+                  No build output files found. Compile the project first.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  {outputFiles.map((of) => (
+                    <div
+                      key={of.path}
+                      style={{
+                        display: "flex", alignItems: "center", justifyContent: "space-between",
+                        padding: "4px 8px", borderRadius: "var(--r-xs)",
+                        background: "var(--ink-base)", border: "1px solid var(--rule-faint)",
+                        fontSize: "0.75rem", fontFamily: "var(--font-mono)",
+                      }}
+                    >
+                      <span style={{ color: "var(--quill-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{of.path}</span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                        <span style={{ color: "var(--quill-muted)", fontSize: "0.6875rem" }}>{Math.max(1, Math.round(of.sizeBytes / 1024))} KB</span>
+                        {project && (
+                          <a
+                            href={`/api/projects/${encodeURIComponent(project)}/output-files?file=${encodeURIComponent(of.path)}`}
+                            download={of.name}
+                            style={{ color: "var(--lamp)", textDecoration: "none", fontSize: "0.6875rem" }}
+                          >
+                            ⬇
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+          </div>
+        </div>
       )}
 
       <details className="compiler-settings-drawer" open={settingsOpen} onToggle={(e) => setSettingsOpen(e.currentTarget.open)}>
         <summary className="compiler-settings-summary">
           <span>⚙ Settings</span>
-          <span style={{ fontSize: "0.6875rem", color: "var(--quill-muted)" }}>{settings.engine} · {settings.mode}</span>
+          <span style={{ fontSize: "0.6875rem", color: "var(--quill-muted)" }}>
+            {settingsSaveState === "saving" ? "saving…"
+              : settingsSaveState === "saved" ? "✓ committed"
+              : settingsSaveState === "error" ? "✗ save failed"
+              : `${settings.engine} · ${settings.mode}`}
+          </span>
         </summary>
         <div className="compiler-settings-body">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span style={{ fontSize: "0.6875rem", fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--quill-muted)" }}>Engine</span>
             <select
               value={settings.engine}
-              onChange={e => onSettingsChange({ ...settings, engine: e.target.value as Engine })}
+              onChange={e => onSettingsChange({ ...settings, engine: e.target.value as Engine }, true)}
               style={{
                 background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
                 borderRadius: "var(--r-sm)", color: "var(--quill-secondary)",
@@ -593,8 +862,8 @@ function PdfPanel({
               }}
             >
               <option value="auto">auto-detect</option>
-              <option value="xelatex">xelatex</option>
               <option value="pdflatex">pdflatex</option>
+              <option value="xelatex">xelatex</option>
               <option value="lualatex">lualatex</option>
               <option value="latexmk">latexmk</option>
             </select>
@@ -604,7 +873,7 @@ function PdfPanel({
             <span style={{ fontSize: "0.6875rem", fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--quill-muted)" }}>Compile Target</span>
             <select
               value={settings.compileTarget}
-              onChange={e => onSettingsChange({ ...settings, compileTarget: e.target.value as "current" | "root" })}
+              onChange={e => onSettingsChange({ ...settings, compileTarget: e.target.value as "current" | "root" }, true)}
               style={{
                 background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
                 borderRadius: "var(--r-sm)", color: "var(--quill-secondary)",
@@ -623,7 +892,7 @@ function PdfPanel({
             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <select
                 value={settings.mode}
-                onChange={e => onSettingsChange({ ...settings, mode: e.target.value as CompileMode })}
+                onChange={e => onSettingsChange({ ...settings, mode: e.target.value as CompileMode }, true)}
                 style={{
                   background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
                   borderRadius: "var(--r-sm)", color: "var(--quill-secondary)",
@@ -642,7 +911,7 @@ function PdfPanel({
                     type="number"
                     min={5} max={300} step={5}
                     value={settings.intervalSeconds}
-                    onChange={e => onSettingsChange({ ...settings, intervalSeconds: Math.max(5, Number(e.target.value)) })}
+                    onChange={e => onSettingsChange({ ...settings, intervalSeconds: Math.max(5, Number(e.target.value)) }, false)}
                     style={{
                       width: 48, padding: "2px 5px",
                       background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
@@ -661,7 +930,7 @@ function PdfPanel({
             <span style={{ fontSize: "0.6875rem", fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--quill-muted)" }}>Auto-save</span>
             <select
               value={settings.autoSaveSeconds}
-              onChange={e => onSettingsChange({ ...settings, autoSaveSeconds: Number(e.target.value) })}
+              onChange={e => onSettingsChange({ ...settings, autoSaveSeconds: Number(e.target.value) }, true)}
               style={{
                 background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
                 borderRadius: "var(--r-sm)", color: "var(--quill-secondary)",
@@ -675,6 +944,36 @@ function PdfPanel({
               <option value={10}>After 10s</option>
               <option value={0}>Disabled</option>
             </select>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 2 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: "0.6875rem", color: "var(--quill-secondary)", cursor: "pointer" }} title="Enable -shell-escape for minted / svg packages">
+              <input
+                type="checkbox"
+                checked={settings.shellEscape}
+                onChange={(e) => onSettingsChange({ ...settings, shellEscape: e.target.checked }, true)}
+                style={{ accentColor: "var(--lamp)" }}
+              />
+              shell-escape
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: "0.6875rem", color: "var(--quill-secondary)", cursor: "pointer" }} title="Stop immediately on first LaTeX error">
+              <input
+                type="checkbox"
+                checked={settings.haltOnError}
+                onChange={(e) => onSettingsChange({ ...settings, haltOnError: e.target.checked }, true)}
+                style={{ accentColor: "var(--lamp)" }}
+              />
+              halt-on-error
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: "0.6875rem", color: "var(--quill-secondary)", cursor: "pointer" }} title="Fast syntax/reference check without embedding images">
+              <input
+                type="checkbox"
+                checked={settings.draftMode}
+                onChange={(e) => onSettingsChange({ ...settings, draftMode: e.target.checked }, true)}
+                style={{ accentColor: "var(--lamp)" }}
+              />
+              draft
+            </label>
           </div>
         </div>
       </details>
@@ -783,12 +1082,16 @@ export default function AppShell() {
   const [fileLoading,  setFileLoading]  = useState(false);
   const [saveState,    setSaveState]    = useState<SaveState>("idle");
 
-  const [compileState,  setCompileState]  = useState<CompileState>("idle");
-  const [compileLog,    setCompileLog]    = useState("");
-  const [errorCount,    setErrorCount]    = useState(0);
-  const [warningCount,  setWarningCount]  = useState(0);
-  const [pdfKey,        setPdfKey]        = useState(0);
-  const [mainFile,      setMainFile]      = useState<string | null>(null);
+  const [compileState,   setCompileState]   = useState<CompileState>("idle");
+  const [compileLog,     setCompileLog]     = useState("");
+  const [resolvedEngine, setResolvedEngine] = useState<string | null>(null);
+  const [diagnostics,    setDiagnostics]    = useState<{ errors: DiagnosticEntry[]; warnings: DiagnosticEntry[] }>({ errors: [], warnings: [] });
+  const [errorCount,     setErrorCount]     = useState(0);
+  const [warningCount,   setWarningCount]   = useState(0);
+  const [pdfKey,         setPdfKey]         = useState(0);
+  const [mainFile,       setMainFile]       = useState<string | null>(null);
+  const [jumpToLine,     setJumpToLine]     = useState<{ line: number; nonce: number } | null>(null);
+  const [syncingProject, setSyncingProject] = useState(false);
 
   // Panel widths — start with SSR-safe defaults, sync from localStorage after mount
   const [railWidth,    setRailWidth]    = useState(200);
@@ -810,10 +1113,13 @@ export default function AppShell() {
   // Compiler settings — persisted to GitHub (.overleaf.json) per project
   // localStorage is used as an instant-boot cache to avoid SSR flicker.
   const [compilerSettings, setCompilerSettings] = useState(DEFAULT_SETTINGS);
+  const [settingsSaveState, setSettingsSaveState] = useState<SettingsSaveState>("idle");
   const [treeRefreshNonce, setTreeRefreshNonce] = useState(0);
   const [projectFilesList, setProjectFilesList] = useState<string[]>([]);
   const fileCacheRef = useRef<Record<string, string>>({});
   const settingsSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadedSettingsProjectRef = useRef<string | null>(null);
+  const pendingSettingsPayloadRef = useRef<{ project: string; settings: any } | null>(null);
 
   const fetchProjectFiles = useCallback(async (projName: string) => {
     try {
@@ -862,57 +1168,116 @@ export default function AppShell() {
   useEffect(() => { localStorage.setItem(PREVIEW_KEY, String(previewWidth)); }, [previewWidth]);
   useEffect(() => { localStorage.setItem(COPILOT_KEY, String(copilotHeight)); }, [copilotHeight]);
 
-  // ── Load project settings from GitHub when project changes ────────────────
-  useEffect(() => {
-    if (!project) {
-      setCompilerSettings(DEFAULT_SETTINGS);
-      return;
-    }
-
-    // 1. Instant boot: apply cached settings from localStorage immediately
-    const cacheKey = `${SETTINGS_KEY}-${project}`;
+  const persistSettingsToRemote = useCallback(async (projName: string, toSave: any) => {
+    setSettingsSaveState("saving");
+    pendingSettingsPayloadRef.current = null;
     try {
-      const cached = localStorage.getItem(cacheKey);
-      if (cached) setCompilerSettings(s => ({ ...s, ...JSON.parse(cached) }));
-    } catch {}
-
-    // 2. Authoritative: fetch from GitHub; merge & update cache
-    fetch(`/api/projects/${encodeURIComponent(project)}/settings`)
-      .then(r => r.json())
-      .then(data => {
-        if (data.ok && data.settings) {
-          setCompilerSettings(s => ({ ...s, ...data.settings }));
-          // Restore last-used mainFile for this project
-          if (data.settings.mainFile) setMainFile(data.settings.mainFile);
-          localStorage.setItem(cacheKey, JSON.stringify(data.settings));
-        }
-      })
-      .catch(() => {/* network error — use cached */});
-
-    settingsProjectRef.current = project;
-  }, [project]);  
-
-  // ── Debounced save of settings to GitHub on change ────────────────────────
-  // We only save after the user is settled (1.5 s), and only when a project is open.
-  useEffect(() => {
-    const proj = settingsProjectRef.current;
-    if (!proj) return;
-
-    // Always update localStorage immediately for instant reload
-    const cacheKey = `${SETTINGS_KEY}-${proj}`;
-    localStorage.setItem(cacheKey, JSON.stringify(compilerSettings));
-
-    // Debounce the GitHub write
-    if (settingsSaveTimer.current) clearTimeout(settingsSaveTimer.current);
-    settingsSaveTimer.current = setTimeout(() => {
-      const toSave = { ...compilerSettings, mainFile: currentMainFile.current };
-      fetch(`/api/projects/${encodeURIComponent(proj)}/settings`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projName)}/settings`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ settings: toSave }),
-      }).catch(() => {/* best-effort */});
-    }, 1500);
-  }, [compilerSettings]);  
+        keepalive: true,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        setSettingsSaveState("saved");
+        setTimeout(() => setSettingsSaveState((cur) => (cur === "saved" ? "idle" : cur)), 2500);
+      } else {
+        setSettingsSaveState("error");
+      }
+    } catch {
+      setSettingsSaveState("error");
+    }
+  }, []);
+
+  const flushPendingSettingsSave = useCallback(() => {
+    if (settingsSaveTimer.current) {
+      clearTimeout(settingsSaveTimer.current);
+      settingsSaveTimer.current = null;
+    }
+    const pending = pendingSettingsPayloadRef.current;
+    if (pending) {
+      persistSettingsToRemote(pending.project, pending.settings);
+    }
+  }, [persistSettingsToRemote]);
+
+  useEffect(() => {
+    const handleUnload = () => { flushPendingSettingsSave(); };
+    window.addEventListener("beforeunload", handleUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleUnload);
+      flushPendingSettingsSave();
+    };
+  }, [flushPendingSettingsSave]);
+
+  // ── Load project settings from GitHub when project changes ────────────────
+  useEffect(() => {
+    loadedSettingsProjectRef.current = null;
+    setSettingsSaveState("idle");
+
+    if (!project) {
+      setCompilerSettings(DEFAULT_SETTINGS);
+      settingsProjectRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    settingsProjectRef.current = project;
+    const cacheKey = `${SETTINGS_KEY}-${project}`;
+    let initial = { ...DEFAULT_SETTINGS };
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) initial = { ...DEFAULT_SETTINGS, ...JSON.parse(cached) };
+    } catch {}
+    setCompilerSettings(initial);
+
+    fetch(`/api/projects/${encodeURIComponent(project)}/settings`)
+      .then(r => r.json())
+      .then(data => {
+        if (cancelled) return;
+        if (data.ok && data.settings) {
+          const merged = { ...DEFAULT_SETTINGS, ...data.settings };
+          setCompilerSettings(merged);
+          if (data.settings.mainFile) {
+            setMainFile(data.settings.mainFile);
+            currentMainFile.current = data.settings.mainFile;
+          }
+          localStorage.setItem(cacheKey, JSON.stringify(merged));
+        }
+        loadedSettingsProjectRef.current = project;
+      })
+      .catch(() => {
+        if (!cancelled) loadedSettingsProjectRef.current = project;
+      });
+
+    return () => { cancelled = true; };
+  }, [project]);
+
+  // Explicit user-driven settings updater (commits immediately for discrete controls)
+  const handleSettingsChange = useCallback((nextSettings: typeof DEFAULT_SETTINGS, immediate = true) => {
+    setCompilerSettings(nextSettings);
+    const proj = currentProject.current;
+    if (!proj) return;
+
+    const cacheKey = `${SETTINGS_KEY}-${proj}`;
+    localStorage.setItem(cacheKey, JSON.stringify(nextSettings));
+
+    const toSave = { ...nextSettings, mainFile: currentMainFile.current };
+    pendingSettingsPayloadRef.current = { project: proj, settings: toSave };
+
+    if (settingsSaveTimer.current) {
+      clearTimeout(settingsSaveTimer.current);
+      settingsSaveTimer.current = null;
+    }
+
+    if (immediate) {
+      persistSettingsToRemote(proj, toSave);
+    } else {
+      settingsSaveTimer.current = setTimeout(() => {
+        persistSettingsToRemote(proj, toSave);
+      }, 300);
+    }
+  }, [persistSettingsToRemote]);
 
   const dragRail    = useCallback((dx: number) => setRailWidth(w    => clamp(w + dx,  80, 900)),  []);
   const dragPreview = useCallback((dx: number) => setPreviewWidth(w => clamp(w - dx, 150, 1100)), []);
@@ -934,30 +1299,27 @@ export default function AppShell() {
   useEffect(() => { currentMainFile.current = mainFile; }, [mainFile]);
   useEffect(() => { settingsRef.current = compilerSettings; }, [compilerSettings]);
 
-  // When mainFile changes, persist it into the project settings
+  // When mainFile changes after settings load, persist it into .overleaf.json
   useEffect(() => {
-    const proj = settingsProjectRef.current;
-    if (!proj || !mainFile) return;
+    if (!project || !mainFile || loadedSettingsProjectRef.current !== project) return;
+    const toSave = { ...settingsRef.current, mainFile };
+    localStorage.setItem(`${SETTINGS_KEY}-${project}`, JSON.stringify(toSave));
     if (settingsSaveTimer.current) clearTimeout(settingsSaveTimer.current);
     settingsSaveTimer.current = setTimeout(() => {
-      const toSave = { ...settingsRef.current, mainFile };
-      fetch(`/api/projects/${encodeURIComponent(proj)}/settings`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ settings: toSave }),
-      }).catch(() => {});
-    }, 1500);
-  }, [mainFile]);  
+      persistSettingsToRemote(project, toSave);
+    }, 600);
+  }, [mainFile, project, persistSettingsToRemote]);
 
   // Reset compile state when project changes
   useEffect(() => {
     setCompileState("idle");
     setCompileLog("");
+    setResolvedEngine(null);
+    setDiagnostics({ errors: [], warnings: [] });
     setErrorCount(0);
     setWarningCount(0);
     setPdfKey(0);
     currentContent.current = "";
-    // mainFile will be restored by the settings loader above if it was saved
     if (!project) setMainFile(null);
   }, [project]);
 
@@ -966,44 +1328,89 @@ export default function AppShell() {
     projectName: string,
     mf: string,
     overrides: { path: string; content: string }[] = [],
+    cleanFirst = false,
   ) => {
     setCompileState("syncing");
     setCompileLog("");
     try {
+      const s = settingsRef.current;
       const res = await fetch(`/api/projects/${encodeURIComponent(projectName)}/compile`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mainFile: mf, engine: settingsRef.current.engine, overrides }),
+        body: JSON.stringify({
+          mainFile: mf,
+          engine: s.engine,
+          cleanFirst,
+          shellEscape: s.shellEscape,
+          haltOnError: s.haltOnError,
+          draftMode: s.draftMode,
+          overrides,
+        }),
       });
       const data = await res.json();
 
-      // Always expose the full log — no hiding
+      if (data.engine) setResolvedEngine(data.engine);
+
       const fullLog = [
         data.log || "",
         data.error && !data.log?.includes(data.error) ? `\n[API error] ${data.error}` : "",
       ].filter(Boolean).join("");
       setCompileLog(fullLog);
 
+      if (data.diagnostics) {
+        setDiagnostics({
+          errors: Array.isArray(data.diagnostics.errors) ? data.diagnostics.errors : [],
+          warnings: Array.isArray(data.diagnostics.warnings) ? data.diagnostics.warnings : [],
+        });
+      } else {
+        setDiagnostics({
+          errors: Array.isArray(data.errors) ? data.errors : [],
+          warnings: Array.isArray(data.warnings) ? data.warnings : [],
+        });
+      }
+
       if (data.ok) {
         setCompileState("success");
-        setErrorCount(data.errors   ?? 0);
-        setWarningCount(data.warnings ?? 0);
-        setPdfKey(k => k + 1);
+        setErrorCount(typeof data.errors === "number" ? data.errors : 0);
+        setWarningCount(typeof data.warnings === "number" ? data.warnings : 0);
+        if (!data.draftMode) setPdfKey(k => k + 1);
+      } else if (data.aborted) {
+        setCompileState("idle");
       } else {
         setCompileState("error");
-        // errorCount from parsed log; fallback to 1 if API couldn't parse
         setErrorCount(
-          Array.isArray(data.errors) ? data.errors.length
+          typeof data.totalErrors === "number" ? data.totalErrors
+          : Array.isArray(data.errors) ? data.errors.length
           : typeof data.errors === "number" ? data.errors
           : 1
         );
-        setWarningCount(0);
+        setWarningCount(typeof data.totalWarnings === "number" ? data.totalWarnings : 0);
       }
     } catch (e: any) {
       setCompileState("error");
       setCompileLog(`Network / server error:\n${e.message}`);
       setErrorCount(1);
     }
+  }, []);
+
+  const handleStopCompile = useCallback(async () => {
+    const proj = currentProject.current;
+    if (!proj) return;
+    try {
+      await fetch(`/api/projects/${encodeURIComponent(proj)}/compile`, { method: "DELETE" });
+      setCompileState("idle");
+    } catch {}
+  }, []);
+
+  const handleClearCache = useCallback(async () => {
+    const proj = currentProject.current;
+    if (!proj) return;
+    try {
+      const r = await fetch(`/api/projects/${encodeURIComponent(proj)}/compile?clean=1`, { method: "DELETE" });
+      const d = await r.json();
+      setCompileLog(`Cleared ${d.cleanedCount ?? 0} cached build artifact(s).`);
+      setCompileState("idle");
+    } catch {}
   }, []);
 
   // ── Auto-compile: debounce delay based on mode ───────────────────────────
@@ -1044,6 +1451,20 @@ export default function AppShell() {
           // 1. Immediately refresh the file tree with zero delay
           setTreeRefreshNonce((n) => n + 1);
           fetchProjectFiles(project);
+
+          // 1b. Reload project settings if .overleaf.json changed externally (e.g. MCP/git pull)
+          if (changedFiles.some((f: string) => f.endsWith(".overleaf.json"))) {
+            fetch(`/api/projects/${encodeURIComponent(project)}/settings`)
+              .then((r) => r.json())
+              .then((d) => {
+                if (d.ok && d.settings) {
+                  const merged = { ...DEFAULT_SETTINGS, ...d.settings };
+                  setCompilerSettings(merged);
+                  localStorage.setItem(`${SETTINGS_KEY}-${project}`, JSON.stringify(merged));
+                }
+              })
+              .catch(() => {});
+          }
 
           // 2. If the active open file was modified externally, refresh editor content
           const currentOpen = currentFile.current;
@@ -1116,18 +1537,32 @@ export default function AppShell() {
   }, [compile, compilerSettings.mode, compilerSettings.intervalSeconds]);
 
   // ── Manual compile (force, no debounce) ──────────────────────────────────
-  const handleManualCompile = useCallback(() => {
+  const handleManualCompile = useCallback((cleanFirst = false) => {
     if (autoCompileTimer.current) clearTimeout(autoCompileTimer.current);
     const proj = currentProject.current;
-    const mf   = currentMainFile.current;
+    const mf   = currentMainFile.current || currentFile.current;
     const file = currentFile.current;
     if (!proj || !mf) return;
     const s = settingsRef.current;
     const relMf = mf.startsWith(`${proj}/`) ? mf.slice(proj.length + 1) : mf;
     const relFile = file && file.startsWith(`${proj}/`) ? file.slice(proj.length + 1) : file;
     const compileFile = (s.compileTarget === "root" && s.rootFile) ? s.rootFile : relMf;
-    compile(proj, compileFile, relFile ? [{ path: relFile, content: currentContent.current }] : []);
+    compile(proj, compileFile, relFile ? [{ path: relFile, content: currentContent.current }] : [], cleanFirst);
   }, [compile]);
+
+  const handleSyncProjectGit = useCallback(async () => {
+    if (!project || syncingProject) return;
+    setSyncingProject(true);
+    try {
+      const res = await fetch("/api/projects/sync", { method: "POST" });
+      const data = await res.json();
+      if (data.changed) {
+        setTreeRefreshNonce((n) => n + 1);
+        fetchProjectFiles(project);
+      }
+    } catch {}
+    finally { setSyncingProject(false); }
+  }, [project, syncingProject, fetchProjectFiles]);
 
   // ── Content change (every keystroke) ─────────────────────────────────────
   const handleContentChange = useCallback((content: string) => {
@@ -1158,6 +1593,7 @@ export default function AppShell() {
 
   // ── Project select ────────────────────────────────────────────────────────
   const handleSelectProject = useCallback((name: string) => {
+    flushPendingSettingsSave();
     if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
     if (autoCompileTimer.current) clearTimeout(autoCompileTimer.current);
     setProject(name);
@@ -1166,7 +1602,7 @@ export default function AppShell() {
     setSaveState("idle");
     setPendingDiff(null);
     fetch(`/api/projects/${encodeURIComponent(name)}/sync-workspace`, { method: "POST" }).catch(() => {});
-  }, []);
+  }, [flushPendingSettingsSave]);
 
   // ── File open ─────────────────────────────────────────────────────────────
   const handleSelectFile = useCallback(async (filePath: string) => {
@@ -1347,6 +1783,18 @@ export default function AppShell() {
     }
   }, [project, selectedFile]);
 
+  const handleJumpToLocation = useCallback(async (targetFile: string | undefined, targetLine: number | undefined) => {
+    const lineNum = targetLine && targetLine > 0 ? targetLine : 1;
+    if (targetFile && project) {
+      const cleaned = targetFile.replace(/^\.\//, "");
+      if (cleaned !== selectedFile && projectFilesList.includes(cleaned)) {
+        await handleSelectFile(cleaned);
+      }
+    }
+    setJumpToLine({ line: lineNum, nonce: Date.now() });
+    setMobileTab("editor");
+  }, [project, selectedFile, projectFilesList, handleSelectFile]);
+
   const filename = selectedFile ? selectedFile.split("/").pop() : undefined;
 
   return (
@@ -1365,7 +1813,7 @@ export default function AppShell() {
               <>
                 <div className="desktop-breadcrumb" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "50vw" }}>
                   <button
-                    onClick={() => { setProject(null); setSelectedFile(null); }}
+                    onClick={() => { flushPendingSettingsSave(); setProject(null); setSelectedFile(null); }}
                     style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--quill-tertiary)", fontSize: "0.8125rem", flexShrink: 0 }}
                   >
                     Projects
@@ -1434,10 +1882,10 @@ export default function AppShell() {
         >
           {project ? (
             <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-              <div className="panel-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 8 }}>
+              <div className="panel-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 6 }}>
                 <button
                   className="btn-sm btn-ghost"
-                  onClick={() => { setProject(null); setSelectedFile(null); }}
+                  onClick={() => { flushPendingSettingsSave(); setProject(null); setSelectedFile(null); }}
                   style={{ fontSize: "0.8125rem", gap: 4, flexShrink: 0 }}
                 >
                   ← Projects
@@ -1460,6 +1908,19 @@ export default function AppShell() {
                 >
                   {project}
                 </span>
+                <button
+                  className="icon-btn"
+                  onClick={handleSyncProjectGit}
+                  disabled={syncingProject}
+                  title="Pull latest commits from GitHub"
+                  style={{ flexShrink: 0 }}
+                >
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"
+                    style={syncingProject ? { animation: "spin 0.8s linear infinite" } : undefined}>
+                    <path d="M2.5 8A5.5 5.5 0 1 1 8 13.5" />
+                    <polyline points="2.5,4.5 2.5,8 6,8" />
+                  </svg>
+                </button>
               </div>
               <div className="panel-scroll" style={{ flex: 1, minHeight: 120 }}>
                 <ProjectTree
@@ -1467,7 +1928,7 @@ export default function AppShell() {
                   selectedFile={selectedFile}
                   onSelect={handleSelectFile}
                   rootFile={compilerSettings.rootFile}
-                  onSetRootFile={(p) => setCompilerSettings(s => ({ ...s, rootFile: p }))}
+                  onSetRootFile={(p) => handleSettingsChange({ ...compilerSettings, rootFile: p }, true)}
                   refreshTrigger={treeRefreshNonce}
                 />
               </div>
@@ -1545,6 +2006,7 @@ export default function AppShell() {
                             if (data.ok && data.settings) {
                               setCompilerSettings((previous) => ({ ...previous, ...data.settings }));
                               if (data.settings.mainFile) setMainFile(data.settings.mainFile);
+                              localStorage.setItem(`${SETTINGS_KEY}-${project}`, JSON.stringify({ ...DEFAULT_SETTINGS, ...data.settings }));
                             }
                           })
                           .catch(() => {});
@@ -1587,6 +2049,7 @@ export default function AppShell() {
                 project={project ?? undefined}
                 filePath={selectedFile ?? undefined}
                 pendingDiff={pendingDiff}
+                jumpToLine={jumpToLine}
                 onAcceptDiffHunk={handleAcceptDiffHunk}
                 onRejectDiffHunk={handleRejectDiffHunk}
                 onAcceptAllDiffs={handleAcceptAllDiffs}
@@ -1683,13 +2146,19 @@ export default function AppShell() {
           pdfKey={pdfKey}
           compileState={compileState}
           compileLog={compileLog}
+          resolvedEngine={resolvedEngine}
+          diagnostics={diagnostics}
           errorCount={errorCount}
           warningCount={warningCount}
           onManualCompile={handleManualCompile}
+          onStopCompile={handleStopCompile}
+          onClearCache={handleClearCache}
           onDownload={handleDownload}
+          onJumpToLocation={handleJumpToLocation}
           width={previewWidth}
           settings={compilerSettings}
-          onSettingsChange={setCompilerSettings}
+          settingsSaveState={settingsSaveState}
+          onSettingsChange={handleSettingsChange}
           isVisibleOnTablet={showTabletPreview}
         />
 

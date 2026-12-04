@@ -35,6 +35,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     texlive-latex-base \
     texlive-latex-recommended \
     texlive-latex-extra \
+    texlive-extra-utils \
     texlive-plain-generic \
     texlive-xetex \
     texlive-luatex \
@@ -97,6 +98,7 @@ COPY --chown=node:node --from=builder /app/.next/static ./.next/static
 
 COPY --chown=node:node texlab-bridge.js ./
 COPY --chown=node:node mcp-server.ts ./
+COPY --chown=node:node lib ./lib
 COPY --chown=node:node --from=builder /app/node_modules ./node_modules
 
 ENV PORT=8080

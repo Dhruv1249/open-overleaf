@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession } from "@/lib/session";
-import { readLocalFile, writeLocalFile, commitPullAndPush, resolveSafeProjectPath } from "@/lib/git";
-
-const SETTINGS_FILENAME = ".overleaf.json";
+import { commitPullAndPush, getRepoRoot, resolveSafeProjectPath } from "@/lib/git";
+import { readProjectSettings, writeProjectSettings } from "@/lib/project-settings";
 
 export async function GET(
   req: NextRequest,
@@ -13,17 +12,12 @@ export async function GET(
   if ("error" in authResult) return authResult.error;
 
   try {
-    const absolutePath = resolveSafeProjectPath(project, SETTINGS_FILENAME);
-    const raw = readLocalFile(absolutePath);
-    if (raw) {
-      const settings = JSON.parse(raw);
-      return NextResponse.json({ ok: true, settings });
-    }
-  } catch {
-    // File doesn't exist yet or is malformed — return null
+    resolveSafeProjectPath(project, "");
+    const settings = readProjectSettings(project, getRepoRoot());
+    return NextResponse.json({ ok: true, settings });
+  } catch (err: any) {
+    return NextResponse.json({ ok: false, error: err.message }, { status: 400 });
   }
-
-  return NextResponse.json({ ok: true, settings: null });
 }
 
 export async function PUT(
@@ -40,12 +34,12 @@ export async function PUT(
   }
 
   try {
-    const absolutePath = resolveSafeProjectPath(project, SETTINGS_FILENAME);
-    const content = JSON.stringify(body.settings, null, 2);
+    resolveSafeProjectPath(project, "");
+    let savedSettings: any = null;
     await commitPullAndPush(`chore: update .overleaf.json for ${project}`, () => {
-      writeLocalFile(absolutePath, content);
+      savedSettings = writeProjectSettings(project, body.settings, getRepoRoot());
     });
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ ok: true, settings: savedSettings });
   } catch (err: any) {
     return NextResponse.json({ ok: false, error: err.message }, { status: 500 });
   }

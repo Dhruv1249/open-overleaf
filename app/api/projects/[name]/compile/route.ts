@@ -1,49 +1,92 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession } from "@/lib/session";
-import { getRepoRoot } from "@/lib/git";
-import { spawn } from "child_process";
+import { getRepoRoot, resolveSafeProjectPath } from "@/lib/git";
+import { readProjectSettings } from "@/lib/project-settings";
+import {
+  cleanBuildArtifactsInDir,
+  detectAvailableEngines,
+  findBinaryPath,
+  resolveCompileEngine,
+  syncProjectDirIncremental,
+} from "@/lib/latex-engine";
+import { parseLatexDiagnostics } from "@/lib/latex-diagnostics";
+import { spawn, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
 
-/*
- * Copies all files from the local git working tree into the LaTeX compilation work directory.
- * Client-supplied overrides (unsaved editor content) are applied on top after the copy.
- */
-async function syncProjectToDisk(
-  project: string,
-  destDir: string
-): Promise<void> {
-  const sourceDir = path.join(getRepoRoot(), project);
-  if (fs.existsSync(sourceDir)) {
-    fs.mkdirSync(destDir, { recursive: true });
-    fs.cpSync(sourceDir, destDir, { recursive: true });
-  }
-}
+const activeCompileProcesses = new Map<string, { proc: ChildProcess; aborted: boolean }>();
 
-// ── Run a process, capture output, resolve with exit code ─────────────────────
-function runProcess(
+function runCompileProcess(
+  project: string,
   cmd: string,
   args: string[],
   cwd: string,
   timeoutMs: number
-): Promise<{ stdout: string; stderr: string; code: number }> {
+): Promise<{ stdout: string; stderr: string; code: number; aborted: boolean }> {
+  const existing = activeCompileProcesses.get(project);
+  if (existing) {
+    existing.aborted = true;
+    try { existing.proc.kill("SIGKILL"); } catch {}
+    activeCompileProcesses.delete(project);
+  }
+
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
-    const proc = spawn(cmd, args, { cwd, env: { ...process.env, PATH: `/usr/bin:/usr/local/bin:${process.env.PATH}` } });
-    const timer = setTimeout(() => { proc.kill("SIGKILL"); }, timeoutMs);
+    const proc = spawn(cmd, args, {
+      cwd,
+      env: { ...process.env, PATH: `/usr/bin:/usr/local/bin:${process.env.PATH}` },
+    });
+    const entry = { proc, aborted: false };
+    activeCompileProcesses.set(project, entry);
+
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch {}
+    }, timeoutMs);
+
     proc.stdout.on("data", (d: Buffer) => { stdout += d.toString(); });
     proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
     proc.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ stdout, stderr, code: code ?? 1 });
+      if (activeCompileProcesses.get(project)?.proc === proc) {
+        activeCompileProcesses.delete(project);
+      }
+      resolve({ stdout, stderr, code: code ?? 1, aborted: entry.aborted });
     });
   });
 }
 
-// ── POST /api/projects/[name]/compile ─────────────────────────────────────────
-// Body: { mainFile: string }
-// Returns: { ok, log, pages? } | { ok: false, error, log? }
+/**
+ * Resolves the generated PDF path across workDir and subdirectories, mirroring to workDir root if needed.
+ */
+function resolveCompiledPdfPath(workDir: string, mainFile: string): string | null {
+  const pdfName = path.basename(mainFile).replace(/\.tex$/i, ".pdf");
+  const rootPdf = path.join(workDir, pdfName);
+  const relDirPdf = path.join(workDir, path.dirname(mainFile), pdfName);
+
+  if (fs.existsSync(relDirPdf)) {
+    if (relDirPdf !== rootPdf) {
+      try { fs.copyFileSync(relDirPdf, rootPdf); } catch {}
+    }
+    return rootPdf;
+  }
+  if (fs.existsSync(rootPdf)) {
+    if (relDirPdf !== rootPdf) {
+      try {
+        fs.mkdirSync(path.dirname(relDirPdf), { recursive: true });
+        fs.copyFileSync(rootPdf, relDirPdf);
+      } catch {}
+    }
+    return rootPdf;
+  }
+  return null;
+}
+
+/**
+ * POST /api/projects/[name]/compile
+ * Compiles a LaTeX project incrementally (or from scratch when cleanFirst=true)
+ * with auto-detected engine, .overleaf.json settings support, and structured diagnostics.
+ */
 export async function POST(
   req: NextRequest,
   ctx: { params: Promise<{ name: string }> }
@@ -54,119 +97,187 @@ export async function POST(
   if ("error" in authResult) return authResult.error;
 
   const body = await req.json().catch(() => ({}));
-  const mainFile: string = body.mainFile || "main.tex";
-  // Engine preference: use what's available; default to pdflatex which is always installed
-  const requestedEngine: string = body.engine || "auto";
+  const repoRoot = getRepoRoot();
 
-  // Detect available engines
-  const engines = ["xelatex", "pdflatex", "lualatex"];
-  const availableEngines = engines.filter(e => fs.existsSync(`/usr/bin/${e}`));
+  let projectSourceDir: string;
+  try {
+    projectSourceDir = resolveSafeProjectPath(project, "");
+  } catch (err: any) {
+    return NextResponse.json({ ok: false, error: err.message }, { status: 400 });
+  }
+
+  const projectSettings = readProjectSettings(project, repoRoot);
+  const mainFile: string = body.mainFile || projectSettings?.mainFile || "main.tex";
+  const requestedEngine: string = body.engine || projectSettings?.engine || "auto";
+  const cleanFirst = Boolean(body.cleanFirst);
+  const shellEscape = body.shellEscape !== undefined ? Boolean(body.shellEscape) : Boolean(projectSettings?.shellEscape);
+  const haltOnError = body.haltOnError !== undefined ? Boolean(body.haltOnError) : Boolean(projectSettings?.haltOnError);
+  const draftMode = body.draftMode !== undefined ? Boolean(body.draftMode) : Boolean(projectSettings?.draftMode);
+
+  const availableEngines = await detectAvailableEngines();
   if (availableEngines.length === 0) {
     return NextResponse.json({
       ok: false,
-      error: "No LaTeX compiler found.\nInstall with: sudo pacman -S texlive-basic texlive-latex texlive-latexextra",
+      error: "No LaTeX compiler found. Install TeX Live (pdflatex/xelatex/lualatex).",
     }, { status: 503 });
   }
 
-  // Pick engine: requested → first available
-  const engine = requestedEngine !== "auto" && availableEngines.includes(requestedEngine)
-    ? requestedEngine
-    : (availableEngines.includes("xelatex") ? "xelatex" : availableEngines[0]);
-  const enginePath = `/usr/bin/${engine}`;
-
   const workDir = `/tmp/oo-compile/${project}`;
+  const startTime = Date.now();
 
   try {
-    await syncProjectToDisk(project, workDir);
-
-    // Apply client-side overrides (unsaved content from the editor)
-    // This lets auto-compile fire without a GitHub save round-trip.
-    const overrides: { path: string; content: string }[] = body.overrides || [];
-    for (const ov of overrides) {
-      const ovPath = path.join(workDir, ov.path);
-      fs.mkdirSync(path.dirname(ovPath), { recursive: true });
-      fs.writeFileSync(ovPath, ov.content, "utf8");
+    if (cleanFirst) {
+      cleanBuildArtifactsInDir(workDir, { removePdf: true });
     }
-    const mainFilePath = path.join(workDir, mainFile);
-    if (!fs.existsSync(mainFilePath)) {
+
+    syncProjectDirIncremental(projectSourceDir, workDir);
+
+    const overrides: { path: string; content: string }[] = Array.isArray(body.overrides) ? body.overrides : [];
+    for (const ov of overrides) {
+      if (!ov?.path || typeof ov.content !== "string") continue;
+      const safeTarget = path.resolve(workDir, ov.path);
+      if (!safeTarget.startsWith(path.resolve(workDir) + path.sep)) continue;
+      fs.mkdirSync(path.dirname(safeTarget), { recursive: true });
+      fs.writeFileSync(safeTarget, ov.content, "utf8");
+    }
+
+    const mainFilePath = path.resolve(workDir, mainFile);
+    if (!mainFilePath.startsWith(path.resolve(workDir) + path.sep) || !fs.existsSync(mainFilePath)) {
       return NextResponse.json({
         ok: false,
         error: `Main file "${mainFile}" not found in project "${project}".`,
       }, { status: 404 });
     }
 
-    // ── Step 2: Delete stale PDF, then run LaTeX compiler ──────────────────
-    // IMPORTANT: workDir persists between requests. If a previous compile
-    // succeeded, the old PDF would still be present. We delete it first so
-    // pdfExists is only true when THIS invocation produced a fresh file.
-    const pdfName = path.basename(mainFile).replace(/\.tex$/, ".pdf");
+    const engine = resolveCompileEngine({
+      requestedEngine,
+      projectSettings,
+      projectDir: workDir,
+      mainFile,
+      availableEngines,
+    });
+    const enginePath = (await findBinaryPath(engine)) || `/usr/bin/${engine}`;
+    const latexmkPath = await findBinaryPath("latexmk");
+
+    const pdfName = path.basename(mainFile).replace(/\.tex$/i, ".pdf");
     const pdfPath = path.join(workDir, pdfName);
     const subDirPdfPath = path.join(path.dirname(mainFilePath), pdfName);
     try { if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath); } catch {}
     try { if (fs.existsSync(subDirPdfPath)) fs.unlinkSync(subDirPdfPath); } catch {}
 
-    // Use latexmk if available (handles bibtex/biber automatically)
-    const latexmkPath = "/usr/bin/latexmk";
-    let result: { stdout: string; stderr: string; code: number };
+    const mainDir = path.dirname(mainFilePath);
+    const mainBase = path.basename(mainFile);
+    const isSubdirMain = mainDir !== path.resolve(workDir);
 
-    if (fs.existsSync(latexmkPath)) {
-      result = await runProcess(
-        latexmkPath,
-        [
-          `-${engine === "xelatex" ? "xelatex" : engine === "lualatex" ? "lualatex" : "pdf"}`,
-          "-interaction=nonstopmode",
-          "-file-line-error",
-          "-synctex=1",
-          `-output-directory=${workDir}`,
-          mainFile,
-        ],
-        workDir,
-        90_000
-      );
-    } else {
-      // Direct engine — run twice for cross-references
-      const compileArgs = [
-        "-interaction=nonstopmode",
-        "-file-line-error",
-        `-output-directory=${workDir}`,
-        mainFile,
+    const extraTeXFlags: string[] = [
+      "-interaction=nonstopmode",
+      "-file-line-error",
+      "-synctex=1",
+    ];
+    if (shellEscape) extraTeXFlags.push("-shell-escape");
+    if (haltOnError) extraTeXFlags.push("-halt-on-error");
+    if (draftMode) extraTeXFlags.push("-draftmode");
+
+    let result: { stdout: string; stderr: string; code: number; aborted: boolean };
+    let method: "latexmk" | "direct" = "direct";
+
+    if (latexmkPath) {
+      method = "latexmk";
+      const engineFlag =
+        engine === "xelatex"
+          ? "-xelatex"
+          : engine === "lualatex"
+            ? "-lualatex"
+            : "-pdf";
+
+      const latexmkArgs = [
+        engineFlag,
+        ...extraTeXFlags,
       ];
-      result = await runProcess(enginePath, compileArgs, workDir, 60_000);
-      if (result.code === 0) {
-        // Second pass for cross-references
-        await runProcess(enginePath, compileArgs, workDir, 60_000);
+      if (isSubdirMain) {
+        latexmkArgs.push("-cd", mainFile);
+      } else {
+        latexmkArgs.push(`-output-directory=${workDir}`, mainBase);
       }
+
+      result = await runCompileProcess(project, latexmkPath, latexmkArgs, workDir, 120_000);
+    } else {
+      const directArgs = [...extraTeXFlags, `-output-directory=${mainDir}`, mainBase];
+      result = await runCompileProcess(project, enginePath, directArgs, mainDir, 60_000);
+      if (!result.aborted && result.code === 0) {
+        const secondPass = await runCompileProcess(project, enginePath, directArgs, mainDir, 60_000);
+        result = {
+          stdout: result.stdout + "\n" + secondPass.stdout,
+          stderr: result.stderr + "\n" + secondPass.stderr,
+          code: secondPass.code,
+          aborted: secondPass.aborted,
+        };
+      }
+    }
+
+    if (result.aborted) {
+      return NextResponse.json({
+        ok: false,
+        aborted: true,
+        engine,
+        method,
+        error: "Compilation cancelled",
+        log: (result.stdout + "\n" + result.stderr).trim(),
+      }, { status: 409 });
     }
 
     const log = (result.stdout + "\n" + result.stderr).trim();
 
-    // Check PDF was produced by THIS compile run (stale files deleted above)
-    let pdfExists = fs.existsSync(pdfPath);
-    if (!pdfExists && fs.existsSync(subDirPdfPath)) {
-      try {
-        fs.copyFileSync(subDirPdfPath, pdfPath);
-        pdfExists = true;
-      } catch {}
-    } else if (pdfExists && !fs.existsSync(subDirPdfPath)) {
-      try {
-        fs.copyFileSync(pdfPath, subDirPdfPath);
-      } catch {}
+    // Persist compile log for get_compilation_log
+    try {
+      fs.writeFileSync(path.join(workDir, "compile.log"), log, "utf-8");
+    } catch {}
+
+    const resolvedPdf = draftMode ? null : resolveCompiledPdfPath(workDir, mainFile);
+    const parsed = parseLatexDiagnostics(log, 100);
+    const durationMs = Date.now() - startTime;
+
+    if (!draftMode && !resolvedPdf) {
+      return NextResponse.json({
+        ok: false,
+        engine,
+        method,
+        durationMs,
+        error: "Compilation failed",
+        errors: parsed.errors,
+        warnings: parsed.warnings,
+        totalErrors: parsed.totalErrors,
+        totalWarnings: parsed.totalWarnings,
+        log,
+      }, { status: 422 });
     }
 
-    if (!pdfExists) {
-      // Parse errors from log
-      const errors = parseLatexErrors(log);
-      return NextResponse.json({ ok: false, error: "Compilation failed", errors, log }, { status: 422 });
+    if (draftMode && result.code !== 0) {
+      return NextResponse.json({
+        ok: false,
+        engine,
+        method,
+        draftMode: true,
+        durationMs,
+        error: "Draft check failed",
+        errors: parsed.errors,
+        warnings: parsed.warnings,
+        totalErrors: parsed.totalErrors,
+        totalWarnings: parsed.totalWarnings,
+        log,
+      }, { status: 422 });
     }
-
-    const errors = parseLatexErrors(log);
-    const warnings = parseLatexWarnings(log);
 
     return NextResponse.json({
       ok: true,
+      engine,
+      method,
+      draftMode,
+      durationMs,
       pdfFile: pdfName,
-      errors: errors.length,
-      warnings: warnings.length,
+      errors: parsed.totalErrors,
+      warnings: parsed.totalWarnings,
+      diagnostics: parsed,
       log,
     });
   } catch (err: any) {
@@ -174,26 +285,42 @@ export async function POST(
   }
 }
 
-// ── Parse LaTeX error lines from compile log ──────────────────────────────────
-function parseLatexErrors(log: string): Array<{ file: string; line: number; message: string }> {
-  const errors: Array<{ file: string; line: number; message: string }> = [];
-  const lines = log.split("\n");
-  // Pattern: "filename.tex:42: Error message" or "! Error message"
-  for (let i = 0; i < lines.length; i++) {
-    const fileLineErr = lines[i].match(/^([^:]+\.tex):(\d+):\s*(.+)$/);
-    if (fileLineErr) {
-      errors.push({ file: fileLineErr[1], line: parseInt(fileLineErr[2]), message: fileLineErr[3].trim() });
-      continue;
-    }
-    if (lines[i].startsWith("!")) {
-      errors.push({ file: "", line: 0, message: lines[i].slice(1).trim() });
-    }
-  }
-  return errors.slice(0, 20); // cap at 20
-}
+/**
+ * DELETE /api/projects/[name]/compile
+ * Cancels an active compilation process for the project (or cleans build cache if ?clean=1).
+ */
+export async function DELETE(
+  req: NextRequest,
+  ctx: { params: Promise<{ name: string }> }
+) {
+  const { name: project } = await ctx.params;
+  const authResult = requireSession(req as unknown as Request);
+  if ("error" in authResult) return authResult.error;
 
-function parseLatexWarnings(log: string): string[] {
-  return log.split("\n")
-    .filter(l => l.toLowerCase().includes("warning"))
-    .slice(0, 20);
+  const url = new URL(req.url);
+  const cleanOnly = url.searchParams.get("clean") === "1";
+
+  const active = activeCompileProcesses.get(project);
+  let cancelled = false;
+  if (active) {
+    active.aborted = true;
+    try { active.proc.kill("SIGKILL"); } catch {}
+    activeCompileProcesses.delete(project);
+    cancelled = true;
+  }
+
+  let removedFiles: string[] = [];
+  if (cleanOnly || url.searchParams.get("removePdf") === "1") {
+    const workDir = `/tmp/oo-compile/${project}`;
+    removedFiles = cleanBuildArtifactsInDir(workDir, {
+      removePdf: url.searchParams.get("removePdf") === "1",
+    });
+  }
+
+  return NextResponse.json({
+    ok: true,
+    cancelled,
+    cleanedCount: removedFiles.length,
+    cleanedFiles: removedFiles,
+  });
 }

@@ -645,6 +645,7 @@ type EditorProps = {
   project?: string;
   filePath?: string;
   pendingDiff?: { original: string; modified: string } | null;
+  jumpToLine?: { line: number; nonce: number } | null;
   onAcceptDiffHunk?: (committedContent: string, remainingModified: string) => void;
   onRejectDiffHunk?: (newEditorText: string) => void;
   onAcceptAllDiffs?: (acceptedContent: string) => void;
@@ -659,6 +660,7 @@ export default function Editor({
   project,
   filePath,
   pendingDiff,
+  jumpToLine,
   onAcceptDiffHunk,
   onRejectDiffHunk,
   onAcceptAllDiffs,
@@ -701,6 +703,16 @@ export default function Editor({
     setDirty(false);
     docVersion.current = 0;
   }, [filename, pendingDiff, initial]);
+
+  useEffect(() => {
+    if (!jumpToLine?.line || !editorInstance) return;
+    try {
+      const targetLine = Math.max(1, jumpToLine.line);
+      editorInstance.revealLineInCenter(targetLine);
+      editorInstance.setPosition({ lineNumber: targetLine, column: 1 });
+      editorInstance.focus();
+    } catch {}
+  }, [jumpToLine, editorInstance]);
 
   // ── TexLab connection for diagnostics ─────────────────────────────────────
   useEffect(() => {

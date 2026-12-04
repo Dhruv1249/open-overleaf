@@ -87,14 +87,15 @@ const functionDeclarations = [
   },
   {
     name: "compile_project",
-    description: "Triggers LaTeX compilation for an open-overleaf project with automatic reference convergence and structured error diagnostics.",
+    description: "Triggers LaTeX compilation for an open-overleaf project via latexmk with smart engine detection, cleanFirst option, and structured error diagnostics.",
     parameters: {
       type: "OBJECT",
       properties: {
         projectName: { type: "STRING", description: "Name of the LaTeX project" },
-        engine: { type: "STRING", description: "Compilation engine: xelatex, pdflatex, lualatex" },
-        entryFile: { type: "STRING", description: "Target tex file to compile" },
-        maxRuns: { type: "INTEGER", description: "Maximum compilation passes for cross-reference convergence (1-4, default: 3)" },
+        engine: { type: "STRING", description: "Compilation engine: auto, pdflatex, xelatex, lualatex, or latexmk" },
+        mainFile: { type: "STRING", description: "Target tex file to compile" },
+        entryFile: { type: "STRING", description: "Alias for mainFile" },
+        cleanFirst: { type: "BOOLEAN", description: "Clean build artifacts before compiling from scratch" },
         includeFullLog: { type: "BOOLEAN", description: "Include complete raw transcript log (default: false)" }
       },
       required: ["projectName"]
@@ -102,14 +103,18 @@ const functionDeclarations = [
   },
   {
     name: "get_compilation_log",
-    description: "Reads the compilation log file (main.log) from local backend directory.",
+    description: "Reads and filters the compilation log file from the last compile run.",
     parameters: {
       type: "OBJECT",
       properties: {
         projectName: { type: "STRING", description: "Name of the project" },
-        logFile: { type: "STRING", description: "Name of log file, defaults to main.log" },
+        logFile: { type: "STRING", description: "Name of log file, defaults to compile.log / main.log" },
+        lines: { type: "INTEGER", description: "Number of tail lines to return" },
         startLine: { type: "INTEGER", description: "1-indexed starting line to slice" },
-        endLine: { type: "INTEGER", description: "1-indexed ending line to slice" }
+        endLine: { type: "INTEGER", description: "1-indexed ending line to slice" },
+        errorsOnly: { type: "BOOLEAN", description: "Return only error lines" },
+        warningsOnly: { type: "BOOLEAN", description: "Return only warning lines" },
+        grep: { type: "STRING", description: "Filter log lines matching substring or regex" }
       },
       required: ["projectName"]
     }
@@ -247,16 +252,19 @@ const functionDeclarations = [
         pdfName: { type: "STRING", description: "PDF filename, defaults to main.pdf" },
         pageNumber: { type: "INTEGER", description: "Page number to render, defaults to 1" },
         dpi: { type: "INTEGER", description: "Image resolution DPI, defaults to 150" },
-        saveToFile: { type: "STRING", description: "Local file path to save PNG directly, avoiding large JSON base64 payloads" },
+        outputPath: { type: "STRING", description: "Optional destination file path to save PNG on disk" },
         crop: {
           type: "OBJECT",
           properties: {
+            top: { type: "NUMBER", description: "Top crop ratio 0..1" },
+            bottom: { type: "NUMBER", description: "Bottom crop ratio 0..1" },
+            left: { type: "NUMBER", description: "Left crop ratio 0..1" },
+            right: { type: "NUMBER", description: "Right crop ratio 0..1" },
             width: { type: "INTEGER", description: "Crop width in pixels" },
             height: { type: "INTEGER", description: "Crop height in pixels" },
             x: { type: "INTEGER", description: "Crop X offset in pixels" },
             y: { type: "INTEGER", description: "Crop Y offset in pixels" }
-          },
-          required: ["width", "height", "x", "y"]
+          }
         }
       },
       required: ["projectName"]
@@ -405,13 +413,25 @@ const functionDeclarations = [
   },
   {
     name: "get_compiler_environment",
-    description: "Queries the backend for installed LaTeX engines (xelatex, pdflatex, lualatex), fonts via fc-list, and package availability via kpsewhich.",
+    description: "Queries the backend for installed LaTeX engines (xelatex, pdflatex, lualatex), fonts via fc-list, and package/class availability via kpsewhich.",
     parameters: {
       type: "OBJECT",
       properties: {
         queryFont: { type: "STRING", description: "Font family name to search for via fc-list" },
-        checkPackage: { type: "STRING", description: "LaTeX package name to check availability via kpsewhich" }
+        checkPackage: { type: "STRING", description: "LaTeX package or class name to check availability via kpsewhich" }
       }
+    }
+  },
+  {
+    name: "get_word_count",
+    description: "Computes word count statistics for a LaTeX project using texcount.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        projectName: { type: "STRING", description: "Name of the LaTeX project" },
+        mainFile: { type: "STRING", description: "Target .tex file" }
+      },
+      required: ["projectName"]
     }
   },
   {

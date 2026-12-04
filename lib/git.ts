@@ -171,24 +171,34 @@ async function cleanStaleGitState(repoDir: string, env: NodeJS.ProcessEnv): Prom
   }
 }
 
+export interface SyncResult {
+  ok: boolean;
+  synced: boolean;
+  changed: boolean;
+  headSha?: string;
+  ahead?: number;
+  behind?: number;
+  conflict?: boolean;
+  message: string;
+}
+
 /**
  * Safely pulls remote changes with rebase and pushes local commits.
  * Never leaves repository in an aborted or dirty state on network/merge errors.
  */
-async function syncRemote(repoDir: string, env: NodeJS.ProcessEnv): Promise<void> {
+async function syncRemote(repoDir: string, env: NodeJS.ProcessEnv): Promise<{ pulled: boolean; pushed: boolean; conflict?: boolean; error?: string }> {
   const gitDir = path.join(repoDir, ".git");
-  if (!fs.existsSync(gitDir)) return;
+  if (!fs.existsSync(gitDir)) return { pulled: false, pushed: false };
 
   try {
     const { stdout: remotes } = await execFileAsync("git", ["remote"], { cwd: repoDir });
     if (!remotes.split("\n").map((r) => r.trim()).includes("origin")) {
-      return;
+      return { pulled: false, pushed: false };
     }
   } catch {
-    return;
+    return { pulled: false, pushed: false };
   }
 
-  // Guarantee clean working tree before pulling
   try {
     const { stdout: dirtyCheck } = await execFileAsync("git", ["status", "--porcelain"], { cwd: repoDir });
     if (dirtyCheck.trim()) {
@@ -201,32 +211,105 @@ async function syncRemote(repoDir: string, env: NodeJS.ProcessEnv): Promise<void
     }
   } catch {}
 
-  // Pull with rebase
+  let pulled = false;
   try {
     await execFileAsync("git", ["pull", "--rebase", "origin", DEFAULT_BRANCH], {
       cwd: repoDir,
       env,
       timeout: 15000,
     });
+    pulled = true;
   } catch (pullErr: any) {
     console.warn(`[Git] Pull --rebase skipped/failed: ${pullErr.message}`);
     try {
       await execFileAsync("git", ["rebase", "--abort"], { cwd: repoDir, env });
     } catch {}
-    return;
+    const isConflict = String(pullErr.message || "").toLowerCase().includes("conflict");
+    return { pulled: false, pushed: false, conflict: isConflict, error: pullErr.message };
   }
 
-  // Push local commits to remote
+  let pushed = false;
   try {
     await execFileAsync("git", ["push", "origin", DEFAULT_BRANCH], {
       cwd: repoDir,
       env,
       timeout: 15000,
     });
+    pushed = true;
     console.log(`[Git] Synced with origin/${DEFAULT_BRANCH}`);
   } catch (pushErr: any) {
     console.warn(`[Git] Push failed: ${pushErr.message}`);
+    return { pulled, pushed: false, error: pushErr.message };
   }
+  return { pulled, pushed };
+}
+
+/**
+ * Checks origin/<branch> for external commits and pulls/pushes safely under the cross-process lock.
+ */
+export async function syncFromRemote(): Promise<SyncResult> {
+  return withRepoLock(async () => {
+    const repoDir = getRepoRoot();
+    const env = buildGitEnv();
+    const gitDir = path.join(repoDir, ".git");
+    if (!fs.existsSync(gitDir)) {
+      return { ok: true, synced: false, changed: false, message: "No local git repository initialized" };
+    }
+
+    await cleanStaleGitState(repoDir, env);
+
+    try {
+      const { stdout: remotes } = await execFileAsync("git", ["remote"], { cwd: repoDir });
+      if (!remotes.split("\n").map((r) => r.trim()).includes("origin")) {
+        const { stdout: headOut } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoDir }).catch(() => ({ stdout: "" }));
+        return { ok: true, synced: false, changed: false, headSha: headOut.trim() || undefined, message: "Local-only repository (no origin remote)" };
+      }
+    } catch (err: any) {
+      return { ok: false, synced: false, changed: false, message: err.message };
+    }
+
+    const beforeSha = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoDir }).then((r) => r.stdout.trim()).catch(() => "");
+    await execFileAsync("git", ["fetch", "origin", DEFAULT_BRANCH], { cwd: repoDir, env, timeout: 15000 });
+
+    const countsOut = await execFileAsync(
+      "git",
+      ["rev-list", "--left-right", "--count", `HEAD...origin/${DEFAULT_BRANCH}`],
+      { cwd: repoDir }
+    ).then((r) => r.stdout.trim()).catch(() => "0\t0");
+    const [aheadStr, behindStr] = countsOut.split(/\s+/);
+    const ahead = parseInt(aheadStr || "0", 10) || 0;
+    const behind = parseInt(behindStr || "0", 10) || 0;
+
+    if (ahead === 0 && behind === 0) {
+      return { ok: true, synced: true, changed: false, headSha: beforeSha || undefined, ahead: 0, behind: 0, message: "Already up to date" };
+    }
+
+    const syncRes = await syncRemote(repoDir, env);
+    const afterSha = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoDir }).then((r) => r.stdout.trim()).catch(() => "");
+
+    if (syncRes.error) {
+      return {
+        ok: false,
+        synced: false,
+        changed: beforeSha !== afterSha,
+        headSha: afterSha || undefined,
+        ahead,
+        behind,
+        conflict: syncRes.conflict,
+        message: syncRes.error,
+      };
+    }
+
+    return {
+      ok: true,
+      synced: true,
+      changed: beforeSha !== afterSha || behind > 0,
+      headSha: afterSha || undefined,
+      ahead,
+      behind,
+      message: behind > 0 ? `Pulled ${behind} commit(s) from origin/${DEFAULT_BRANCH}` : `Pushed ${ahead} commit(s) to origin/${DEFAULT_BRANCH}`,
+    };
+  });
 }
 
 /*
@@ -235,7 +318,8 @@ async function syncRemote(repoDir: string, env: NodeJS.ProcessEnv): Promise<void
  */
 export async function commitPullAndPush(
   commitMessage: string,
-  mutation?: () => void | Promise<void>
+  mutation?: () => void | Promise<void>,
+  options?: { deferPush?: boolean }
 ): Promise<void> {
   return withRepoLock(async () => {
     const repoDir = getRepoRoot();
@@ -263,8 +347,10 @@ export async function commitPullAndPush(
       console.log(`[Git] Committed locally: ${commitMessage}`);
     }
 
-    // 5. Sync to remote
-    await syncRemote(repoDir, env);
+    // 5. Sync to remote unless deferred
+    if (!options?.deferPush) {
+      await syncRemote(repoDir, env);
+    }
   });
 }
 

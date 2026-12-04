@@ -1,17 +1,24 @@
 import * as fs from "fs";
 import * as path from "path";
 import { execFileAsync, getProjectsDir, resolveSafePath, commitPullAndPush } from "../git.ts";
+import { findBinaryPath } from "../../latex-engine.ts";
+import { readProjectSettings, writeProjectSettings } from "../../project-settings.ts";
 import type { ToolDefinition } from "../types.ts";
 
 export const envToolDefinitions: ToolDefinition[] = [
   {
     name: "get_compiler_environment",
-    description: "Inspects the Overleaf LaTeX compilation environment. Returns available compiler engines (pdflatex, xelatex, lualatex), installed system fonts (via fc-list), and verifies whether specific LaTeX packages (.sty/.cls) or system fonts are installed.",
+    description: "Inspects the Overleaf LaTeX compilation environment. Returns available compiler engines (pdflatex, xelatex, lualatex, latexmk), bibliography/utility binaries, installed system fonts (via fc-list), and checks LaTeX packages/classes (.sty, .cls, .bst, .def, .tex) via kpsewhich.",
     inputSchema: {
       type: "object",
       properties: {
         queryFont: { type: "string", description: "Optional font family name to search for (e.g. 'Times', 'Liberation', 'Roboto', 'Arial')" },
-        checkPackage: { type: "string", description: "Optional LaTeX package name to test for presence (e.g. 'microtype', 'biblatex', 'tikz')" },
+        checkPackage: { type: "string", description: "Optional LaTeX package, class, or style name to test for presence (e.g. 'microtype', 'llncs', 'IEEEtran', 'IEEEtran.cls')" },
+        checkPackages: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of multiple LaTeX packages/classes to check in one call",
+        },
       },
     },
   },
@@ -29,7 +36,7 @@ export const envToolDefinitions: ToolDefinition[] = [
   },
   {
     name: "get_project_settings",
-    description: "Retrieves compiler and project settings (engine, mainFile, rootFile) from .overleaf.json.",
+    description: "Retrieves compiler and project settings (engine, compiler, mainFile, rootFile, shellEscape, haltOnError, draftMode, mode) from .overleaf.json.",
     inputSchema: {
       type: "object",
       properties: {
@@ -40,17 +47,63 @@ export const envToolDefinitions: ToolDefinition[] = [
   },
   {
     name: "update_project_settings",
-    description: "Updates project settings (.overleaf.json) including default compilation engine and main file.",
+    description: "Updates project settings (.overleaf.json) including compilation engine, mainFile, rootFile, shellEscape, haltOnError, and draftMode, and commits to Git.",
     inputSchema: {
       type: "object",
       properties: {
         projectName: { type: "string", description: "Name of the LaTeX project" },
-        settings: { type: "object", description: "Settings dictionary to store" },
+        settings: { type: "object", description: "Settings dictionary to merge and store" },
       },
       required: ["projectName", "settings"],
     },
   },
 ];
+
+const KNOWN_TEX_EXT_RE = /\.(sty|cls|bst|def|fd|tex|cfg|clo|bbx|cbx|lbx)$/i;
+
+interface PackageProbeResult {
+  query: string;
+  found: boolean;
+  path?: string;
+  matchedFiles: string[];
+  type?: string;
+}
+
+/**
+ * Checks whether a LaTeX package, document class, or bibliography style is installed via kpsewhich.
+ */
+async function probeTexPackage(rawName: string): Promise<PackageProbeResult> {
+  const cleaned = rawName.trim();
+  const candidates = KNOWN_TEX_EXT_RE.test(cleaned)
+    ? [cleaned]
+    : [`${cleaned}.sty`, `${cleaned}.cls`, `${cleaned}.bst`, `${cleaned}.def`, `${cleaned}.tex`];
+
+  const matchedFiles: string[] = [];
+  try {
+    // kpsewhich returns exit code 1 if ANY candidate is missing, so run with -all or ignore non-zero exit when stdout has matches
+    const { stdout } = await execFileAsync("kpsewhich", candidates).catch((err: any) => ({
+      stdout: err?.stdout || "",
+    }));
+    for (const line of String(stdout).split("\n").map((l) => l.trim()).filter(Boolean)) {
+      matchedFiles.push(line);
+    }
+  } catch {}
+
+  const firstMatch = matchedFiles[0];
+  let type: string | undefined;
+  if (firstMatch) {
+    const ext = path.extname(firstMatch).toLowerCase();
+    type = ext === ".cls" ? "class" : ext === ".sty" ? "package" : ext === ".bst" ? "bibtex-style" : ext.slice(1);
+  }
+
+  return {
+    query: cleaned,
+    found: matchedFiles.length > 0,
+    path: firstMatch,
+    matchedFiles,
+    type,
+  };
+}
 
 function resolveDefaultProjectName(): string {
   const projectsDirectory = getProjectsDir();
@@ -102,28 +155,36 @@ function extractMarkdownSection(fullMarkdownContent: string, sectionKey: string)
 export async function handleEnvTool(name: string, args: Record<string, any>): Promise<any> {
   if (name === "get_compiler_environment") {
     const queryFont = args?.queryFont ? String(args.queryFont).toLowerCase() : null;
-    const checkPackage = args?.checkPackage ? String(args.checkPackage).replace(/\.sty$/, "") : null;
+    const checkPackage = args?.checkPackage ? String(args.checkPackage).trim() : null;
+    const checkPackages: string[] = Array.isArray(args?.checkPackages)
+      ? args.checkPackages.map((p: any) => String(p).trim()).filter(Boolean)
+      : [];
 
-    // Check available LaTeX engines
     const engines: Record<string, boolean> = {
-      pdflatex: fs.existsSync("/usr/bin/pdflatex") || fs.existsSync("/usr/local/bin/pdflatex"),
-      xelatex: fs.existsSync("/usr/bin/xelatex") || fs.existsSync("/usr/local/bin/xelatex"),
-      lualatex: fs.existsSync("/usr/bin/lualatex") || fs.existsSync("/usr/local/bin/lualatex"),
-      latexmk: fs.existsSync("/usr/bin/latexmk") || fs.existsSync("/usr/local/bin/latexmk"),
+      pdflatex: Boolean(await findBinaryPath("pdflatex")),
+      xelatex: Boolean(await findBinaryPath("xelatex")),
+      lualatex: Boolean(await findBinaryPath("lualatex")),
+      latexmk: Boolean(await findBinaryPath("latexmk")),
     };
 
-    // System tools
     const utilities: Record<string, boolean> = {
-      pdftoppm: fs.existsSync("/usr/bin/pdftoppm"),
-      pdfinfo: fs.existsSync("/usr/bin/pdfinfo"),
-      convert: fs.existsSync("/usr/bin/convert"),
-      chktex: fs.existsSync("/usr/bin/chktex"),
-      texlab: fs.existsSync("/usr/local/bin/texlab") || fs.existsSync("/usr/bin/texlab"),
+      bibtex: Boolean(await findBinaryPath("bibtex")),
+      biber: Boolean(await findBinaryPath("biber")),
+      makeindex: Boolean(await findBinaryPath("makeindex")),
+      texcount: Boolean(await findBinaryPath("texcount")),
+      synctex: Boolean(await findBinaryPath("synctex")),
+      pdftoppm: Boolean(await findBinaryPath("pdftoppm")),
+      pdfinfo: Boolean(await findBinaryPath("pdfinfo")),
+      convert: Boolean(await findBinaryPath("convert")),
+      chktex: Boolean(await findBinaryPath("chktex")),
+      texlab: Boolean(await findBinaryPath("texlab")),
+      gs: Boolean(await findBinaryPath("gs")),
+      git: Boolean(await findBinaryPath("git")),
     };
 
-    // Query fonts via fc-list
     let matchingFonts: string[] = [];
     let sampleFonts: string[] = [];
+    let totalFontsCount = 0;
     try {
       const { stdout: fontList } = await execFileAsync("fc-list", [":", "family"]);
       const uniqueFamilies = Array.from(
@@ -135,6 +196,7 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
         )
       ).sort();
 
+      totalFontsCount = uniqueFamilies.length;
       if (queryFont) {
         matchingFonts = uniqueFamilies.filter((f) => f.toLowerCase().includes(queryFont));
       }
@@ -143,26 +205,35 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
       sampleFonts = ["Standard TeX Live Fonts (Computer Modern, Latin Modern, TeX Gyre)"];
     }
 
-    // Check package presence via kpsewhich
-    let packageFound: boolean | undefined;
-    let packagePath: string | undefined;
+    let singleProbe: PackageProbeResult | undefined;
     if (checkPackage) {
-      try {
-        const { stdout: kpseOut } = await execFileAsync("kpsewhich", [`${checkPackage}.sty`]);
-        packagePath = kpseOut.trim();
-        packageFound = Boolean(packagePath);
-      } catch {
-        packageFound = false;
+      singleProbe = await probeTexPackage(checkPackage);
+    }
+
+    let batchProbes: Record<string, PackageProbeResult> | undefined;
+    if (checkPackages.length > 0) {
+      batchProbes = {};
+      for (const pkg of checkPackages) {
+        batchProbes[pkg] = await probeTexPackage(pkg);
       }
     }
 
     return {
       engines,
       utilities,
-      installedFontsCount: sampleFonts.length > 1 ? sampleFonts.length : undefined,
+      installedFontsCount: totalFontsCount || undefined,
       sampleInstalledFonts: sampleFonts,
       ...(queryFont ? { queryFont, matchingFonts, fontFound: matchingFonts.length > 0 } : {}),
-      ...(checkPackage ? { checkPackage, packageFound, packagePath: packagePath || undefined } : {}),
+      ...(singleProbe
+        ? {
+            checkPackage: singleProbe.query,
+            packageFound: singleProbe.found,
+            packagePath: singleProbe.path,
+            packageType: singleProbe.type,
+            matchedFiles: singleProbe.matchedFiles,
+          }
+        : {}),
+      ...(batchProbes ? { packages: batchProbes } : {}),
     };
   }
 
@@ -272,16 +343,9 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
 
   if (name === "get_project_settings") {
     const projectName = String(args?.projectName);
-    const settingsAbsolutePath = resolveSafePath(projectName, ".overleaf.json");
-    if (!fs.existsSync(settingsAbsolutePath)) {
-      return { settings: null };
-    }
-    try {
-      const rawSettings = fs.readFileSync(settingsAbsolutePath, "utf-8");
-      return { settings: JSON.parse(rawSettings) };
-    } catch {
-      return { settings: null };
-    }
+    resolveSafePath(projectName, ".");
+    const settings = readProjectSettings(projectName, getProjectsDir());
+    return { settings };
   }
 
   if (name === "update_project_settings") {
@@ -290,11 +354,12 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
     if (!settings || typeof settings !== "object") {
       throw new Error("settings object required");
     }
-    const settingsAbsolutePath = resolveSafePath(projectName, ".overleaf.json");
-    fs.mkdirSync(path.dirname(settingsAbsolutePath), { recursive: true });
-    fs.writeFileSync(settingsAbsolutePath, JSON.stringify(settings, null, 2), "utf-8");
-    await commitPullAndPush(`mcp: update settings for ${projectName}`);
-    return { message: `Settings updated for project ${projectName}` };
+    resolveSafePath(projectName, ".");
+    let saved: any = null;
+    await commitPullAndPush(`mcp: update settings for ${projectName}`, () => {
+      saved = writeProjectSettings(projectName, settings, getProjectsDir());
+    });
+    return { message: `Settings updated for project ${projectName}`, settings: saved };
   }
 
   throw new Error(`Unknown env tool: ${name}`);

@@ -58,13 +58,14 @@ export const fileToolDefinitions: ToolDefinition[] = [
   },
   {
     name: "write_project_file",
-    description: "Writes or overwrites the full content of a file, then commits and pushes to Git.",
+    description: "Writes or overwrites the full content of a file, then commits and pushes to Git (or set deferPush=true when batching multiple calls before sync_project_git).",
     inputSchema: {
       type: "object",
       properties: {
         projectName: { type: "string", description: "Name of the LaTeX project" },
         filePath: { type: "string", description: "Relative file path" },
         content: { type: "string", description: "Full UTF-8 content to write" },
+        deferPush: { type: "boolean", description: "Commit locally without waiting for remote GitHub SSH push (call sync_project_git afterwards)" },
       },
       required: ["projectName", "filePath", "content"],
     },
@@ -80,6 +81,7 @@ export const fileToolDefinitions: ToolDefinition[] = [
         target: { type: "string", description: "Exact string or snippet to find and replace" },
         replacement: { type: "string", description: "New replacement string" },
         replaceAll: { type: "boolean", description: "If true, replaces all occurrences instead of only the first (default: false)" },
+        deferPush: { type: "boolean", description: "Commit locally without remote GitHub SSH push" },
       },
       required: ["projectName", "filePath", "target", "replacement"],
     },
@@ -104,6 +106,7 @@ export const fileToolDefinitions: ToolDefinition[] = [
           },
         },
         commitMessage: { type: "string", description: "Optional Git commit message" },
+        deferPush: { type: "boolean", description: "Commit locally without remote GitHub SSH push" },
       },
       required: ["projectName", "files"],
     },
@@ -258,6 +261,7 @@ export async function handleFileTool(name: string, args: Record<string, any>): P
     const projectName = String(args?.projectName);
     const filePath = String(args?.filePath);
     const content = String(args?.content ?? "");
+    const deferPush = Boolean(args?.deferPush);
     const absoluteFilePath = resolveSafePath(projectName, filePath);
     fs.mkdirSync(path.dirname(absoluteFilePath), { recursive: true });
     fs.writeFileSync(absoluteFilePath, content, "utf-8");
@@ -268,7 +272,7 @@ export async function handleFileTool(name: string, args: Record<string, any>): P
       fs.writeFileSync(compileWorkPath, content, "utf-8");
     } catch {}
 
-    await commitPullAndPush(`mcp: write ${projectName}/${filePath}`);
+    await commitPullAndPush(`mcp: write ${projectName}/${filePath}`, undefined, { deferPush });
     return { success: true, message: `Successfully wrote ${filePath} in project ${projectName}` };
   }
 
@@ -278,6 +282,7 @@ export async function handleFileTool(name: string, args: Record<string, any>): P
     const target = String(args?.target ?? "");
     const replacement = String(args?.replacement ?? "");
     const replaceAll = Boolean(args?.replaceAll);
+    const deferPush = Boolean(args?.deferPush);
 
     if (!target) {
       throw new Error("Target string to replace cannot be empty");
@@ -306,7 +311,7 @@ export async function handleFileTool(name: string, args: Record<string, any>): P
       }
     } catch {}
 
-    await commitPullAndPush(`mcp: edit ${projectName}/${filePath}`);
+    await commitPullAndPush(`mcp: edit ${projectName}/${filePath}`, undefined, { deferPush });
     const repCount = replaceAll ? currentContent.split(target).length - 1 : 1;
     return {
       success: true,
@@ -319,6 +324,7 @@ export async function handleFileTool(name: string, args: Record<string, any>): P
   if (name === "batch_write_files") {
     const projectName = String(args?.projectName);
     const files = args?.files;
+    const deferPush = Boolean(args?.deferPush);
     if (!Array.isArray(files) || files.length === 0) {
       throw new Error("files array must be provided and non-empty");
     }
@@ -342,7 +348,7 @@ export async function handleFileTool(name: string, args: Record<string, any>): P
     }
 
     const commitMsg = String(args?.commitMessage || `mcp: batch write ${writtenPaths.length} file(s) in ${projectName}`);
-    await commitPullAndPush(commitMsg);
+    await commitPullAndPush(commitMsg, undefined, { deferPush });
 
     return {
       success: true,

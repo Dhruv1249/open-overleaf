@@ -1,11 +1,10 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 
 type Project = { name: string; manifest?: any };
 type Session = { login: string; avatar_url?: string } | null;
 
-// ── Icons ──────────────────────────────────────────────────────────────────────
 function GitHubIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
@@ -29,6 +28,33 @@ function PlusIcon() {
     </svg>
   );
 }
+function UploadZipIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.5 10.5v2.5h11v-2.5" />
+      <path d="M8 9.5V3" />
+      <path d="M5 5.5L8 3L11 5.5" />
+    </svg>
+  );
+}
+function DownloadZipIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.5 10.5v2.5h11v-2.5" />
+      <path d="M8 2.5V9.5" />
+      <path d="M5 6.5L8 9.5L11 6.5" />
+    </svg>
+  );
+}
+function SyncIcon({ spinning }: { spinning?: boolean }) {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"
+      style={spinning ? { animation: "spin 0.8s linear infinite" } : undefined}>
+      <path d="M2.5 8A5.5 5.5 0 1 1 8 13.5" />
+      <polyline points="2.5,4.5 2.5,8 6,8" />
+    </svg>
+  );
+}
 function TrashIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
@@ -39,7 +65,6 @@ function TrashIcon() {
   );
 }
 
-// ── Modal ──────────────────────────────────────────────────────────────────────
 function Modal({
   title, onClose, children,
 }: { title: string; onClose: () => void; children: React.ReactNode }) {
@@ -69,7 +94,6 @@ function Modal({
   );
 }
 
-// ── Main component ─────────────────────────────────────────────────────────────
 export default function ProjectsList({ onSelect }: { onSelect: (name: string) => void }) {
   const [projects,       setProjects]       = useState<Project[] | null>(null);
   const [session,        setSession]        = useState<Session>(null);
@@ -77,19 +101,27 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
   const [activeProject,  setActiveProject]  = useState<string | null>(null);
   const [hoveredProject, setHoveredProject] = useState<string | null>(null);
 
-  // Create dialog state
   const [showCreate,   setShowCreate]   = useState(false);
   const [createName,   setCreateName]   = useState("");
   const [createDesc,   setCreateDesc]   = useState("");
   const [creating,     setCreating]     = useState(false);
   const [createError,  setCreateError]  = useState<string | null>(null);
 
-  // Delete dialog state
+  const [showImportZip, setShowImportZip] = useState(false);
+  const [zipFile,       setZipFile]       = useState<File | null>(null);
+  const [zipName,       setZipName]       = useState("");
+  const [zipDesc,       setZipDesc]       = useState("");
+  const [importingZip,  setImportingZip]  = useState(false);
+  const [importError,   setImportError]   = useState<string | null>(null);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [syncingGit,   setSyncingGit]   = useState(false);
+  const [syncNotice,   setSyncNotice]   = useState<string | null>(null);
+
   const [deleteTarget,  setDeleteTarget]  = useState<string | null>(null);
   const [deleting,      setDeleting]      = useState(false);
   const [deleteError,   setDeleteError]   = useState<string | null>(null);
 
-  // ── Load ───────────────────────────────────────────────────────────────────
   const loadData = useCallback(() => {
     setLoading(true);
     Promise.all([
@@ -108,7 +140,24 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
 
   const handleConnect = () => { window.location.href = "/api/auth/github/login"; };
 
-  // ── Create ─────────────────────────────────────────────────────────────────
+  const handleSyncGit = useCallback(async () => {
+    if (syncingGit) return;
+    setSyncingGit(true);
+    setSyncNotice(null);
+    try {
+      const res = await fetch("/api/projects/sync", { method: "POST" });
+      const data = await res.json();
+      setSyncNotice(data.message || (data.ok ? "Synced" : "Sync failed"));
+      if (data.changed) loadData();
+      setTimeout(() => setSyncNotice(null), 3500);
+    } catch (e: any) {
+      setSyncNotice(e.message);
+      setTimeout(() => setSyncNotice(null), 3500);
+    } finally {
+      setSyncingGit(false);
+    }
+  }, [syncingGit, loadData]);
+
   const openCreate = () => {
     setCreateName(""); setCreateDesc(""); setCreateError(null); setShowCreate(true);
   };
@@ -129,7 +178,30 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
     finally { setCreating(false); }
   }, [createName, createDesc, loadData]);
 
-  // ── Delete ─────────────────────────────────────────────────────────────────
+  const openImportZip = () => {
+    setZipFile(null); setZipName(""); setZipDesc(""); setImportError(null); setShowImportZip(true);
+  };
+  const submitImportZip = useCallback(async () => {
+    if (!zipFile) return;
+    setImportingZip(true); setImportError(null);
+    try {
+      const form = new FormData();
+      form.append("file", zipFile);
+      form.append("name", zipName.trim() || zipFile.name.replace(/\.zip$/i, ""));
+      form.append("description", zipDesc.trim());
+      const res = await fetch("/api/projects/import-zip", { method: "POST", body: form });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "Failed to import ZIP");
+      setShowImportZip(false);
+      loadData();
+      if (data.name) {
+        setActiveProject(data.name);
+        onSelect(data.name);
+      }
+    } catch (e: any) { setImportError(e.message); }
+    finally { setImportingZip(false); }
+  }, [zipFile, zipName, zipDesc, loadData, onSelect]);
+
   const submitDelete = useCallback(async () => {
     if (!deleteTarget) return;
     setDeleting(true); setDeleteError(null);
@@ -144,7 +216,6 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
     finally { setDeleting(false); }
   }, [deleteTarget, activeProject, loadData]);
 
-  // ── Loading skeleton ───────────────────────────────────────────────────────
   if (loading) {
     return (
       <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
@@ -163,20 +234,36 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-
-      {/* ── Header ── */}
       <div className="panel-header">
         <span className="panel-header-label">Projects</span>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
           {session && (
-            <button
-              className="icon-btn"
-              title="New Project"
-              onClick={openCreate}
-              style={{ color: "var(--lamp)" }}
-            >
-              <PlusIcon />
-            </button>
+            <>
+              <button
+                className="icon-btn"
+                title="Sync with GitHub remote"
+                onClick={handleSyncGit}
+                disabled={syncingGit}
+              >
+                <SyncIcon spinning={syncingGit} />
+              </button>
+              <button
+                className="icon-btn"
+                title="Import Project (.zip)"
+                onClick={openImportZip}
+                style={{ color: "var(--lamp)" }}
+              >
+                <UploadZipIcon />
+              </button>
+              <button
+                className="icon-btn"
+                title="New Project"
+                onClick={openCreate}
+                style={{ color: "var(--lamp)" }}
+              >
+                <PlusIcon />
+              </button>
+            </>
           )}
           {!session && (
             <button className="btn-sm btn-primary" onClick={handleConnect} style={{ fontSize: "0.75rem" }}>
@@ -187,7 +274,19 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
         </div>
       </div>
 
-      {/* ── Auth notice ── */}
+      {syncNotice && (
+        <div style={{
+          padding: "5px 12px",
+          fontSize: "0.7rem",
+          fontFamily: "var(--font-mono)",
+          color: "var(--lamp)",
+          background: "rgba(200,169,110,0.08)",
+          borderBottom: "1px solid var(--rule-faint)",
+        }}>
+          {syncNotice}
+        </div>
+      )}
+
       {!session && (
         <div className="auth-notice">
           <div className="auth-notice-title">GitHub not connected</div>
@@ -201,7 +300,6 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
         </div>
       )}
 
-      {/* ── Project list ── */}
       <div className="panel-scroll" style={{ flex: 1 }}>
         {projects && projects.length > 0 ? (
           projects.map((p) => (
@@ -225,7 +323,7 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
                   )}
                   <div className="project-meta" style={{ marginTop: 4, gap: 6 }}>
                     <span className="chip chip-neutral" style={{ fontSize: "0.6875rem", padding: "1px 5px" }}>
-                      {p.manifest?.compiler || "xelatex"}
+                      {p.manifest?.engine || p.manifest?.compiler || "auto"}
                     </span>
                     <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.75rem", color: "var(--quill-muted)" }}>
                       {p.manifest?.branch || "main"}
@@ -234,54 +332,78 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
                 </div>
               </div>
 
-              {/* ── Delete button (hover only) ── */}
-              <button
-                title={`Delete project "${p.name}"`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setDeleteError(null);
-                  setDeleteTarget(p.name);
-                }}
+              {/* Hover actions: Download ZIP + Delete */}
+              <div
                 style={{
                   position: "absolute", top: 10, right: 10,
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                  width: 26, height: 26,
-                  background: "var(--ink-danger-dim)",
-                  border: "1px solid rgba(176,82,82,0.25)",
-                  borderRadius: "var(--r-sm)",
-                  color: "var(--ink-danger)",
-                  cursor: "pointer",
+                  display: "flex", gap: 4,
                   opacity: hoveredProject === p.name ? 1 : 0,
                   pointerEvents: hoveredProject === p.name ? "auto" : "none",
                   transition: "opacity 0.15s ease",
                 }}
               >
-                <TrashIcon />
-              </button>
+                <a
+                  href={`/api/projects/${encodeURIComponent(p.name)}/export-zip?includePdf=1`}
+                  download={`${p.name}.zip`}
+                  title={`Download "${p.name}" as .zip`}
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    display: "flex", alignItems: "center", justifyContent: "center",
+                    width: 26, height: 26,
+                    background: "rgba(200,169,110,0.12)",
+                    border: "1px solid rgba(200,169,110,0.3)",
+                    borderRadius: "var(--r-sm)",
+                    color: "var(--lamp)",
+                    textDecoration: "none",
+                  }}
+                >
+                  <DownloadZipIcon />
+                </a>
+                <button
+                  title={`Delete project "${p.name}"`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDeleteError(null);
+                    setDeleteTarget(p.name);
+                  }}
+                  style={{
+                    display: "flex", alignItems: "center", justifyContent: "center",
+                    width: 26, height: 26,
+                    background: "var(--ink-danger-dim)",
+                    border: "1px solid rgba(176,82,82,0.25)",
+                    borderRadius: "var(--r-sm)",
+                    color: "var(--ink-danger)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <TrashIcon />
+                </button>
+              </div>
             </div>
           ))
         ) : (
           <div style={{ padding: "20px 16px" }}>
             <p style={{ fontSize: "0.8125rem", color: "var(--quill-muted)", lineHeight: 1.6 }}>
               {session
-                ? "No projects found. Click + to create your first project."
+                ? "No projects found. Click + to create or upload a .zip project."
                 : "Sign in to load your projects."}
             </p>
             {session && (
-              <button
-                className="btn-sm btn-primary"
-                onClick={openCreate}
-                style={{ marginTop: 8, gap: 6 }}
-              >
-                <PlusIcon />
-                New Project
-              </button>
+              <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                <button className="btn-sm btn-primary" onClick={openCreate} style={{ gap: 6 }}>
+                  <PlusIcon />
+                  New Project
+                </button>
+                <button className="btn-sm btn-ghost" onClick={openImportZip} style={{ gap: 6 }}>
+                  <UploadZipIcon />
+                  Upload .zip
+                </button>
+              </div>
             )}
           </div>
         )}
       </div>
 
-      {/* ── Create project modal ── */}
       {showCreate && (
         <Modal title="New Project" onClose={() => setShowCreate(false)}>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -329,7 +451,7 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
               />
             </div>
             <div style={{ fontSize: "0.75rem", color: "var(--quill-muted)" }}>
-              Creates a new top-level directory on GitHub. Name may only contain letters, numbers, hyphens, underscores, spaces, and dots.
+              Creates a new project with <code>.overleaf.json</code> committed to GitHub.
             </div>
             {createError && (
               <div style={{ fontSize: "0.8125rem", color: "var(--ink-danger)", padding: "6px 8px", background: "var(--ink-danger-dim)", borderRadius: "var(--r-sm)" }}>
@@ -351,7 +473,98 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
         </Modal>
       )}
 
-      {/* ── Delete confirmation modal ── */}
+      {showImportZip && (
+        <Modal title="Upload Project (.zip)" onClose={() => setShowImportZip(false)}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <input
+              ref={zipInputRef}
+              type="file"
+              accept=".zip,application/zip"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0] || null;
+                setZipFile(f);
+                if (f && !zipName) {
+                  setZipName(f.name.replace(/\.zip$/i, ""));
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => zipInputRef.current?.click()}
+              style={{
+                padding: "14px 12px",
+                background: "var(--ctrl-bg)",
+                border: "1px dashed var(--rule-emphasis)",
+                borderRadius: "var(--r-sm)",
+                color: zipFile ? "var(--lamp)" : "var(--quill-secondary)",
+                fontFamily: "var(--font-mono)",
+                fontSize: "0.8125rem",
+                cursor: "pointer",
+                textAlign: "center",
+              }}
+            >
+              {zipFile ? `📦 ${zipFile.name} (${Math.round(zipFile.size / 1024)} KB)` : "Click to select a .zip archive…"}
+            </button>
+            <div>
+              <label style={{ display: "block", fontSize: "0.75rem", color: "var(--quill-tertiary)", marginBottom: 4 }}>
+                Project name *
+              </label>
+              <input
+                type="text"
+                placeholder="imported-paper"
+                value={zipName}
+                onChange={(e) => setZipName(e.target.value)}
+                style={{
+                  width: "100%", padding: "7px 10px",
+                  background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
+                  borderRadius: "var(--r-sm)", color: "var(--quill-primary)",
+                  fontSize: "0.875rem", fontFamily: "var(--font-mono)", outline: "none",
+                  boxSizing: "border-box",
+                }}
+              />
+            </div>
+            <div>
+              <label style={{ display: "block", fontSize: "0.75rem", color: "var(--quill-tertiary)", marginBottom: 4 }}>
+                Description (optional)
+              </label>
+              <input
+                type="text"
+                placeholder="Imported from Overleaf…"
+                value={zipDesc}
+                onChange={(e) => setZipDesc(e.target.value)}
+                style={{
+                  width: "100%", padding: "7px 10px",
+                  background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
+                  borderRadius: "var(--r-sm)", color: "var(--quill-primary)",
+                  fontSize: "0.875rem", fontFamily: "var(--font-ui)", outline: "none",
+                  boxSizing: "border-box",
+                }}
+              />
+            </div>
+            <div style={{ fontSize: "0.75rem", color: "var(--quill-muted)" }}>
+              Automatically strips a single wrapping root folder, detects the main <code>.tex</code> file, and selects the compiler engine.
+            </div>
+            {importError && (
+              <div style={{ fontSize: "0.8125rem", color: "var(--ink-danger)", padding: "6px 8px", background: "var(--ink-danger-dim)", borderRadius: "var(--r-sm)" }}>
+                {importError}
+              </div>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 6, marginTop: 16, justifyContent: "flex-end" }}>
+            <button className="btn-sm btn-ghost" onClick={() => setShowImportZip(false)}>Cancel</button>
+            <button
+              className="btn-sm"
+              onClick={submitImportZip}
+              disabled={importingZip || !zipFile || !zipName.trim()}
+              style={{ background: "var(--lamp-dim)", borderColor: "rgba(200,169,110,0.3)", color: "var(--lamp)" }}
+            >
+              {importingZip ? "Importing…" : "Import Project"}
+            </button>
+          </div>
+        </Modal>
+      )}
+
       {deleteTarget && (
         <Modal title={`Delete "${deleteTarget}"?`} onClose={() => setDeleteTarget(null)}>
           <p style={{ fontSize: "0.875rem", color: "var(--quill-secondary)", lineHeight: 1.65, margin: 0 }}>

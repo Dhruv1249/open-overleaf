@@ -40,4 +40,17 @@ export interface StructuredCompileResult {
   rawLogSnippet?: string;
 }
 
+export interface McpImageContentBlock {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+export interface McpTextContentBlock {
+  type: "text";
+  text: string;
+}
+
+export type McpContentBlock = McpTextContentBlock | McpImageContentBlock;
+
 export type ToolHandler = (toolArguments: Record<string, any>) => Promise<any>;
