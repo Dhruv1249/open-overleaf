@@ -37,6 +37,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     texlive-latex-recommended \
     texlive-latex-extra \
     texlive-extra-utils \
+    latexdiff \
     texlive-plain-generic \
     texlive-xetex \
     texlive-luatex \

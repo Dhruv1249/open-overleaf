@@ -1,11 +1,11 @@
 import * as fs from "fs";
 import * as path from "path";
-import { commitPullAndPush, execFileAsync, getProjectsDir, resolveSafePath } from "../git.ts";
+import { commitPullAndPush, getProjectsDir, resolveSafePath } from "../git.ts";
 import { createProjectFromTemplateOrClone, type StarterTemplateId } from "../../project-templates.ts";
 import { appendBibtexIfMissing, fetchBibtexEntry } from "../../bibtex-helper.ts";
 import { auditLatexProject } from "../../project-audit.ts";
 import { readProjectSettings } from "../../project-settings.ts";
-import { detectAvailableEngines, findBinaryPath, resolveCompileEngine, syncProjectDirIncremental } from "../../latex-engine.ts";
+import { compileDiffPdf } from "../../latex-diff.ts";
 import { createTransferTicket } from "../../transfer-token.ts";
 import type { ToolDefinition } from "../types.ts";
 
@@ -192,7 +192,8 @@ export async function handleAcademicTool(name: string, args: Record<string, any>
     const newSha = args?.newSha ? String(args.newSha).trim() : "WORKING";
     const projectDir = resolveSafePath(projectName, ".");
     const settings = readProjectSettings(projectName, repoRoot);
-    const filePath = (args?.filePath ? String(args.filePath) : settings?.mainFile || "main.tex").replace(/^\/+/, "");
+    const mainFile = (settings?.rootFile || settings?.mainFile || "main.tex").replace(/^\/+/, "");
+    const filePath = (args?.filePath ? String(args.filePath) : mainFile).replace(/^\/+/, "");
 
     if (!oldSha || !/^[a-zA-Z0-9._\-/~^]+$/.test(oldSha)) {
       throw new Error("Valid oldSha revision is required");
@@ -201,89 +202,16 @@ export async function handleAcademicTool(name: string, args: Record<string, any>
       throw new Error("Invalid newSha revision");
     }
 
-    const latexdiffBin = await findBinaryPath("latexdiff");
-    if (!latexdiffBin) {
-      throw new Error("latexdiff binary not installed on server");
-    }
-
-    const relGitPath = path.posix.join(projectName, filePath.replace(/\\/g, "/"));
-    const { stdout: oldContent } = await execFileAsync("git", ["show", `${oldSha}:${relGitPath}`], {
-      cwd: repoRoot,
-      maxBuffer: 10 * 1024 * 1024,
-    });
-
-    let newContent: string;
-    if (newSha === "WORKING") {
-      const currentAbs = resolveSafePath(projectName, filePath);
-      if (!fs.existsSync(currentAbs)) {
-        throw new Error(`File "${filePath}" not found in workspace`);
-      }
-      newContent = fs.readFileSync(currentAbs, "utf-8");
-    } else {
-      const { stdout } = await execFileAsync("git", ["show", `${newSha}:${relGitPath}`], {
-        cwd: repoRoot,
-        maxBuffer: 10 * 1024 * 1024,
-      });
-      newContent = stdout;
-    }
-
-    const workDir = `/tmp/oo-preview/${projectName}-diff`;
-    fs.mkdirSync(workDir, { recursive: true });
-    syncProjectDirIncremental(projectDir, workDir);
-
-    const oldTmp = path.join(workDir, "__oo_diff_old.tex");
-    const newTmp = path.join(workDir, "__oo_diff_new.tex");
-    const diffDir = path.dirname(path.resolve(workDir, filePath));
-    fs.mkdirSync(diffDir, { recursive: true });
-    const diffTexPath = path.join(diffDir, "__oo_diff.tex");
-    const diffPdfInDir = path.join(diffDir, "__oo_diff.pdf");
-    const rootDiffPdf = path.join(workDir, "diff.pdf");
-
-    fs.writeFileSync(oldTmp, oldContent, "utf-8");
-    fs.writeFileSync(newTmp, newContent, "utf-8");
-
-    const { stdout: diffSource } = await execFileAsync(
-      latexdiffBin,
-      ["--flatten", oldTmp, newTmp],
-      { cwd: workDir, maxBuffer: 20 * 1024 * 1024, timeout: 25000 }
-    ).catch(() =>
-      execFileAsync(latexdiffBin, [oldTmp, newTmp], {
-        cwd: workDir,
-        maxBuffer: 20 * 1024 * 1024,
-        timeout: 25000,
-      })
-    );
-
-    fs.writeFileSync(diffTexPath, diffSource, "utf-8");
-
-    const availableEngines = await detectAvailableEngines();
-    const engine = resolveCompileEngine({
-      requestedEngine: settings?.engine || "auto",
+    const result = await compileDiffPdf({
+      repoRoot,
+      projectDir,
+      projectName,
+      oldSha,
+      newSha,
+      filePath,
+      mainFile,
       projectSettings: settings,
-      projectDir: workDir,
-      mainFile: filePath,
-      availableEngines,
     });
-    const latexmkBin = await findBinaryPath("latexmk");
-
-    if (latexmkBin) {
-      const flag = engine === "xelatex" ? "-xelatex" : engine === "lualatex" ? "-lualatex" : "-pdf";
-      await execFileAsync(latexmkBin, [flag, "-interaction=nonstopmode", "-f", "__oo_diff.tex"], {
-        cwd: diffDir,
-        timeout: 60000,
-      }).catch(() => {});
-    } else {
-      const bin = (await findBinaryPath(engine)) || `/usr/bin/${engine}`;
-      await execFileAsync(bin, ["-interaction=nonstopmode", "__oo_diff.tex"], {
-        cwd: diffDir,
-        timeout: 45000,
-      }).catch(() => {});
-    }
-
-    if (!fs.existsSync(diffPdfInDir)) {
-      throw new Error("latexdiff PDF compilation produced no output");
-    }
-    fs.copyFileSync(diffPdfInDir, rootDiffPdf);
 
     return {
       success: true,
@@ -291,9 +219,11 @@ export async function handleAcademicTool(name: string, args: Record<string, any>
       filePath,
       oldSha,
       newSha,
-      engine,
-      diffPdfPath: rootDiffPdf,
-      sizeBytes: fs.statSync(rootDiffPdf).size,
+      engine: result.engine,
+      diffMethod: result.diffMethod,
+      compiledEntry: result.compiledEntry,
+      diffPdfPath: result.diffPdfPath,
+      sizeBytes: result.sizeBytes,
       webViewerPath: `/api/projects/${encodeURIComponent(projectName)}/diff-pdf`,
     };
   }

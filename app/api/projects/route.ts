@@ -56,6 +56,7 @@ export async function POST(req: NextRequest) {
           engine: "auto",
           mode: "debounced",
           autoSaveSeconds: 3,
+          compileTarget: "root",
           mainFile: "main.tex",
         },
         repoRoot

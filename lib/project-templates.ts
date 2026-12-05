@@ -330,6 +330,7 @@ export function createProjectFromTemplateOrClone(params: {
       description: description || template.description,
       branch: process.env.DEFAULT_BRANCH || "main",
       engine: template.engine,
+      compileTarget: "root",
       mainFile: template.mainFile,
       rootFile: template.mainFile,
     },

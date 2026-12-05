@@ -14,6 +14,7 @@ export interface ProjectSettings {
   compileTarget: CompileTarget;
   rootFile: string | null;
   mainFile?: string | null;
+  rootManuallyCleared?: boolean;
   shellEscape: boolean;
   haltOnError: boolean;
   draftMode: boolean;
@@ -28,7 +29,7 @@ export const DEFAULT_PROJECT_SETTINGS: ProjectSettings = {
   mode: "debounced",
   intervalSeconds: 30,
   autoSaveSeconds: 3,
-  compileTarget: "current",
+  compileTarget: "root",
   rootFile: null,
   mainFile: null,
   shellEscape: false,
@@ -72,7 +73,8 @@ export function normalizeProjectSettings(raw: Record<string, any> | null | undef
     ? Math.max(0, Math.min(300, Math.round(input.autoSaveSeconds)))
     : DEFAULT_PROJECT_SETTINGS.autoSaveSeconds;
 
-  const compileTarget: CompileTarget = input.compileTarget === "root" ? "root" : "current";
+  const rawTarget = typeof input.compileTarget === "string" ? input.compileTarget : undefined;
+  const compileTarget: CompileTarget = rawTarget === "current" ? "current" : "root";
   const rootFile = typeof input.rootFile === "string" && input.rootFile.trim() ? input.rootFile.trim() : null;
   const mainFile = typeof input.mainFile === "string" && input.mainFile.trim() ? input.mainFile.trim() : null;
 
@@ -89,6 +91,10 @@ export function normalizeProjectSettings(raw: Record<string, any> | null | undef
     haltOnError: Boolean(input.haltOnError),
     draftMode: Boolean(input.draftMode),
   };
+
+  if (input.rootManuallyCleared === true) {
+    result.rootManuallyCleared = true;
+  }
 
   if (typeof input.description === "string") {
     result.description = input.description;
@@ -114,20 +120,34 @@ export function resolveProjectsRoot(overrideRoot?: string): string {
 
 /**
  * Reads normalized settings for a project from .overleaf.json (falling back to legacy manifest if present).
+ * When main.tex exists and rootFile was not explicitly set or cleared, defaults rootFile to main.tex.
  */
 export function readProjectSettings(projectName: string, overrideRoot?: string): ProjectSettings | null {
   const projectDir = path.resolve(resolveProjectsRoot(overrideRoot), projectName);
   const settingsPath = path.join(projectDir, SETTINGS_FILENAME);
   const legacyPath = path.join(projectDir, ".open-overleaf", "project.json");
+  const hasMainTex = fs.existsSync(path.join(projectDir, "main.tex"));
 
   for (const candidate of [settingsPath, legacyPath]) {
     if (!fs.existsSync(candidate)) continue;
     try {
       const parsed = JSON.parse(fs.readFileSync(candidate, "utf-8"));
-      return normalizeProjectSettings(parsed);
+      const raw = parsed && typeof parsed === "object" ? { ...parsed } : {};
+      if (hasMainTex && !raw.rootFile && !raw.rootManuallyCleared) {
+        raw.rootFile = "main.tex";
+        if (!raw.mainFile) raw.mainFile = "main.tex";
+      }
+      return normalizeProjectSettings(raw);
     } catch {
       // Ignore malformed settings file and try fallback
     }
+  }
+  if (hasMainTex) {
+    return normalizeProjectSettings({
+      rootFile: "main.tex",
+      mainFile: "main.tex",
+      compileTarget: "root",
+    });
   }
   return null;
 }
@@ -142,9 +162,44 @@ export function writeProjectSettings(
 ): ProjectSettings {
   const projectDir = path.resolve(resolveProjectsRoot(overrideRoot), projectName);
   const existing = readProjectSettings(projectName, overrideRoot) || {};
-  const merged = normalizeProjectSettings({ ...existing, ...partialOrFull });
+  const nextRaw: Record<string, any> = { ...existing, ...partialOrFull };
+  if (typeof partialOrFull.compiler === "string" && partialOrFull.engine === undefined) {
+    nextRaw.engine = partialOrFull.compiler;
+  } else if (typeof partialOrFull.engine === "string" && partialOrFull.compiler === undefined) {
+    nextRaw.compiler = partialOrFull.engine;
+  }
+  if (partialOrFull.rootFile === null) {
+    nextRaw.rootManuallyCleared = true;
+  } else if (typeof partialOrFull.rootFile === "string" && partialOrFull.rootFile.trim()) {
+    delete nextRaw.rootManuallyCleared;
+  }
+  const merged = normalizeProjectSettings(nextRaw);
   const settingsPath = path.join(projectDir, SETTINGS_FILENAME);
   fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
   fs.writeFileSync(settingsPath, JSON.stringify(merged, null, 2), "utf-8");
   return merged;
+}
+
+/**
+ * Automatically sets main.tex as rootFile when main.tex is created/uploaded and no root was explicitly chosen or cleared.
+ */
+export function ensureDefaultRootIfMainTex(
+  projectName: string,
+  relPath: string,
+  overrideRoot?: string
+): ProjectSettings | null {
+  if (relPath.replace(/^\.\//, "") !== "main.tex") return null;
+  const existing = readProjectSettings(projectName, overrideRoot);
+  if (existing && (existing.rootManuallyCleared || existing.rootFile)) {
+    return existing;
+  }
+  return writeProjectSettings(
+    projectName,
+    {
+      rootFile: "main.tex",
+      mainFile: existing?.mainFile || "main.tex",
+      compileTarget: existing?.compileTarget || "root",
+    },
+    overrideRoot
+  );
 }

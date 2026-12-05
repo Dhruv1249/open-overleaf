@@ -465,6 +465,7 @@ export async function handleAssetTool(name: string, args: Record<string, any>): 
         projectName,
         {
           engine: detectedEngine,
+          compileTarget: "root",
           mainFile: detectedMain,
           rootFile: detectedMain,
         },

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession } from "@/lib/session";
-import { writeLocalFileBuffer, commitPullAndPush, resolveSafeProjectPath } from "@/lib/git";
+import { writeLocalFileBuffer, commitPullAndPush, getRepoRoot, resolveSafeProjectPath } from "@/lib/git";
+import { ensureDefaultRootIfMainTex } from "@/lib/project-settings";
 
 /**
  * POST /api/projects/[name]/upload
@@ -58,8 +59,11 @@ export async function POST(
 
   if (filesToSave.length > 0) {
     await commitPullAndPush(`feat: upload ${filesToSave.length} file(s) to ${project}/${targetDir || ""}`, () => {
+      const repoRoot = getRepoRoot();
       for (const item of filesToSave) {
         writeLocalFileBuffer(item.path, item.buffer);
+        const rel = targetDir ? `${targetDir}/${item.safePath}` : item.safePath;
+        ensureDefaultRootIfMainTex(project, rel, repoRoot);
       }
     });
   }

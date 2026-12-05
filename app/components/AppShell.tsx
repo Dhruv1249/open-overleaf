@@ -142,15 +142,16 @@ const SETTINGS_KEY  = "oo-compiler-settings";
 const COPILOT_KEY   = "oo-copilot-height";
 
 const DEFAULT_SETTINGS = {
-  engine:          "auto"       as Engine,
-  mode:            "debounced"  as CompileMode,
-  intervalSeconds: 30,
-  autoSaveSeconds: 3,
-  compileTarget:   "current"   as "current" | "root",
-  rootFile:        null        as string | null,
-  shellEscape:     false,
-  haltOnError:     false,
-  draftMode:       false,
+  engine:              "auto"       as Engine,
+  mode:                "debounced"  as CompileMode,
+  intervalSeconds:     30,
+  autoSaveSeconds:     3,
+  compileTarget:       "root"       as "current" | "root",
+  rootFile:            null         as string | null,
+  rootManuallyCleared: false,
+  shellEscape:         false,
+  haltOnError:         false,
+  draftMode:           false,
 };
 
 
@@ -174,6 +175,7 @@ function PdfPanel({
   onInverseSynctex,
   onShareProject,
   onRunAudit,
+  texFiles = [],
   width,
   settings,
   settingsSaveState,
@@ -198,6 +200,7 @@ function PdfPanel({
   onInverseSynctex?: (page: number, x: number, y: number) => void;
   onShareProject?: () => void;
   onRunAudit?: () => void;
+  texFiles?: string[];
   width: number;
   settings: typeof DEFAULT_SETTINGS;
   settingsSaveState: SettingsSaveState;
@@ -987,6 +990,36 @@ function PdfPanel({
             </select>
           </div>
 
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span style={{ fontSize: "0.6875rem", fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--quill-muted)" }}>Root File</span>
+            <select
+              value={settings.rootFile || ""}
+              onChange={(e) => {
+                const nextRoot = e.target.value || null;
+                onSettingsChange(
+                  {
+                    ...settings,
+                    rootFile: nextRoot,
+                    rootManuallyCleared: nextRoot === null,
+                  },
+                  true
+                );
+              }}
+              style={{
+                background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
+                borderRadius: "var(--r-sm)", color: "var(--quill-secondary)",
+                fontSize: "0.75rem", fontFamily: "var(--font-mono)",
+                cursor: "pointer", outline: "none", padding: "2px 6px",
+                maxWidth: 140, textOverflow: "ellipsis", whiteSpace: "nowrap",
+              }}
+            >
+              <option value="">None (use current)</option>
+              {Array.from(new Set([...(settings.rootFile ? [settings.rootFile] : []), ...texFiles])).map((f) => (
+                <option key={f} value={f}>{f}</option>
+              ))}
+            </select>
+          </div>
+
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
             <span style={{ fontSize: "0.6875rem", fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--quill-muted)" }}>Compile</span>
             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
@@ -1367,6 +1400,20 @@ export default function AppShell() {
 
     return () => { cancelled = true; };
   }, [project]);
+
+  // If main.tex is added or present in project and rootFile hasn't been explicitly set/cleared, adopt main.tex as root
+  useEffect(() => {
+    if (!project || loadedSettingsProjectRef.current !== project) return;
+    if (!compilerSettings.rootFile && !compilerSettings.rootManuallyCleared && projectFilesList.includes("main.tex")) {
+      const next = { ...compilerSettings, rootFile: "main.tex", compileTarget: compilerSettings.compileTarget || ("root" as const) };
+      setCompilerSettings(next);
+      localStorage.setItem(`${SETTINGS_KEY}-${project}`, JSON.stringify(next));
+      if (!currentMainFile.current) {
+        setMainFile("main.tex");
+        currentMainFile.current = "main.tex";
+      }
+    }
+  }, [project, projectFilesList, compilerSettings]);
 
   // Explicit user-driven settings updater (commits immediately for discrete controls)
   const handleSettingsChange = useCallback((nextSettings: typeof DEFAULT_SETTINGS, immediate = true) => {
@@ -2242,7 +2289,7 @@ export default function AppShell() {
                     selectedFile={selectedFile}
                     onSelect={handleSelectFile}
                     rootFile={compilerSettings.rootFile}
-                    onSetRootFile={(p) => handleSettingsChange({ ...compilerSettings, rootFile: p }, true)}
+                    onSetRootFile={(p) => handleSettingsChange({ ...compilerSettings, rootFile: p, compileTarget: "root", rootManuallyCleared: false }, true)}
                     refreshTrigger={treeRefreshNonce}
                   />
                 ) : (
@@ -2585,6 +2632,7 @@ export default function AppShell() {
           onInverseSynctex={handleInverseSynctex}
           onShareProject={() => handleCreateShareLink("project")}
           onRunAudit={handleRunAudit}
+          texFiles={projectFilesList.filter((f) => /\.tex$/i.test(f))}
           width={previewWidth}
           settings={compilerSettings}
           settingsSaveState={settingsSaveState}

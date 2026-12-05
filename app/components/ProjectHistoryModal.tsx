@@ -195,7 +195,7 @@ export default function ProjectHistoryModal({
               Project Checkpoints &amp; Redline Diff — {project}
             </h3>
             <span style={{ fontSize: "0.75rem", color: "var(--quill-muted)" }}>
-              Tag milestones, roll back project history, or compile a `latexdiff` PDF against working files.
+              Tag milestones, roll back project history, or compile a redline diff PDF against working files.
             </span>
           </div>
           <button type="button" className="btn-sm" onClick={onClose}>
@@ -277,14 +277,16 @@ export default function ProjectHistoryModal({
                 background: "rgba(255,255,255,0.02)",
               }}
             >
-              <span style={{ color: "var(--quill-muted)" }}>latexdiff file:</span>
+              <span style={{ color: "var(--quill-muted)", whiteSpace: "nowrap" }}>Diff file:</span>
               <input
                 type="text"
                 value={diffFile}
                 onChange={(e) => setDiffFile(e.target.value)}
+                title={diffFile}
                 style={{
-                  width: 170,
-                  padding: "3px 8px",
+                  flex: 1,
+                  minWidth: 200,
+                  padding: "4px 8px",
                   borderRadius: 4,
                   border: "1px solid var(--border-subtle)",
                   background: "var(--surface-input, #0d1117)",

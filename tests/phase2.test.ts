@@ -11,6 +11,8 @@ import { parseSynctexViewOutput, parseSynctexEditOutput } from "../lib/synctex.t
 import { searchInProjectDir } from "../lib/project-search.ts";
 import { createTransferTicket, verifyTransferTicket } from "../lib/transfer-token.ts";
 import { allToolDefinitions } from "../lib/mcp/registry.ts";
+import { ensureDefaultRootIfMainTex, readProjectSettings, writeProjectSettings } from "../lib/project-settings.ts";
+import { buildFallbackLatexDiff, injectDiffPreamble } from "../lib/latex-diff.ts";
 
 test("starter templates and project clone skip compiled artifacts", () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oo-phase2-tpl-"));
@@ -159,4 +161,60 @@ test("MCP tool registry includes all Phase 2 academic and workflow tools", () =>
   ]) {
     assert.ok(names.has(required), `Missing MCP tool: ${required}`);
   }
+});
+
+test("main.tex automatically becomes default root with compileTarget=root and can be changed later", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oo-phase2-root-"));
+  try {
+    // 1. Project without .overleaf.json but with main.tex
+    const bareProj = path.join(tmpRoot, "bare-proj");
+    fs.mkdirSync(bareProj, { recursive: true });
+    fs.writeFileSync(path.join(bareProj, "main.tex"), "\\documentclass{article}");
+
+    const bareSettings = readProjectSettings("bare-proj", tmpRoot);
+    assert.ok(bareSettings);
+    assert.equal(bareSettings.rootFile, "main.tex");
+    assert.equal(bareSettings.compileTarget, "root");
+
+    // 2. Empty project gets main.tex created later -> auto-sets root
+    const emptyProj = path.join(tmpRoot, "late-main");
+    fs.mkdirSync(emptyProj, { recursive: true });
+    writeProjectSettings("late-main", { engine: "auto" }, tmpRoot);
+    fs.writeFileSync(path.join(emptyProj, "main.tex"), "\\documentclass{article}");
+    ensureDefaultRootIfMainTex("late-main", "main.tex", tmpRoot);
+
+    const afterCreate = readProjectSettings("late-main", tmpRoot);
+    assert.ok(afterCreate);
+    assert.equal(afterCreate.rootFile, "main.tex");
+    assert.equal(afterCreate.compileTarget, "root");
+
+    // 3. Changing compileTarget to current and rootFile to paper.tex persists permanently
+    writeProjectSettings("late-main", { compileTarget: "current", rootFile: "paper.tex" }, tmpRoot);
+    const updated = readProjectSettings("late-main", tmpRoot);
+    assert.ok(updated);
+    assert.equal(updated.compileTarget, "current");
+    assert.equal(updated.rootFile, "paper.tex");
+
+    // 4. Clearing rootFile explicitly keeps it null even though main.tex exists
+    writeProjectSettings("late-main", { rootFile: null }, tmpRoot);
+    const cleared = readProjectSettings("late-main", tmpRoot);
+    assert.ok(cleared);
+    assert.equal(cleared.rootFile, null);
+    assert.equal(cleared.rootManuallyCleared, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("fallback LaTeX diff generates compilable DIFdel/DIFadd markup and preamble macros", () => {
+  const oldTex = "\\section{Intro}\nOld sentence here.\n";
+  const newTex = "\\section{Intro}\nNew improved sentence here.\n";
+  const diffBody = buildFallbackLatexDiff(oldTex, newTex);
+  assert.ok(diffBody.includes("\\DIFdel{Old sentence here.}"));
+  assert.ok(diffBody.includes("\\DIFadd{New improved sentence here.}"));
+
+  const rootDoc = "\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\end{document}\n";
+  const wrapped = injectDiffPreamble(rootDoc);
+  assert.ok(wrapped.includes("\\providecommand{\\DIFadd}"));
+  assert.ok(wrapped.includes("\\usepackage[normalem]{ulem}"));
 });

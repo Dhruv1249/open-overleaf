@@ -5,8 +5,10 @@ import {
   writeLocalFile,
   deleteLocalPath,
   commitPullAndPush,
+  getRepoRoot,
   resolveSafeProjectPath,
 } from "@/lib/git";
+import { ensureDefaultRootIfMainTex } from "@/lib/project-settings";
 import { requireSession } from "@/lib/session";
 import fs from "fs";
 import path from "path";
@@ -99,6 +101,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ name: stri
       }
       await commitPullAndPush(`feat: create file ${project}/${filePath}`, () => {
         writeLocalFile(absolutePath, content);
+        ensureDefaultRootIfMainTex(project, filePath, getRepoRoot());
       });
     }
 

@@ -64,6 +64,7 @@ export async function POST(req: NextRequest) {
             engine: detectedEngine,
             mode: "debounced",
             autoSaveSeconds: 3,
+            compileTarget: "root",
             mainFile: detectedMain,
             rootFile: detectedMain,
           },
