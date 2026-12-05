@@ -16,6 +16,7 @@ import { buildFallbackLatexDiff, injectDiffPreamble } from "../lib/latex-diff.ts
 import { indexProjectSymbols, parseBibEntries } from "../lib/project-symbols.ts";
 import { maskLatexNonProse } from "../lib/spellcheck.ts";
 import { buildArxivSubmissionBundle, stripLatexCommentsPreserveMagic } from "../lib/arxiv-bundler.ts";
+import { parseTexcountOutput } from "../lib/texcount.ts";
 import { extractZipBuffer } from "../lib/zip.ts";
 
 test("starter templates and project clone skip compiled artifacts", () => {
@@ -311,4 +312,23 @@ test("arXiv submission bundler packages tex, bbl, and referenced graphics while 
     fs.rmSync(tmpProj, { recursive: true, force: true });
     fs.rmSync(compileDir, { recursive: true, force: true });
   }
+});
+
+test("parseTexcountOutput extracts totals accurately even when trailing (errors:N) lines appear", () => {
+  const sampleBrief = `0+0+0 (0/0/0/0) File: main.tex
+41+0+0 (0/0/0/0) Included file: ./sections/01_title_abstract.tex
+4833+251+67 (50/9/13/3) Included file: ./sections/02_body.tex
+Sum of files: main.tex
+4874+251+67 (50/9/13/3) File(s) total: main.tex
+(errors:8)`;
+
+  const sampleOneLine = `5192\n(errors:8)\n`;
+  const parsed = parseTexcountOutput(sampleBrief, sampleOneLine);
+  assert.equal(parsed.wordsInText, 4874);
+  assert.equal(parsed.wordsInHeaders, 251);
+  assert.equal(parsed.wordsInCaptions, 67);
+  assert.equal(parsed.totalWords, 5192);
+
+  const parsedFallback = parseTexcountOutput("", sampleOneLine);
+  assert.equal(parsedFallback.totalWords, 5192);
 });

@@ -4,6 +4,8 @@ import * as crypto from "crypto";
 import { execFileAsync, getProjectsDir, resolveSafePath } from "../git.ts";
 import { cleanBuildArtifactsInDir, findBinaryPath } from "../../latex-engine.ts";
 import { filterCompilationLog, parseLatexDiagnostics } from "../../latex-diagnostics.ts";
+import { readProjectSettings } from "../../project-settings.ts";
+import { countLatexWordsFallback, parseTexcountOutput } from "../../texcount.ts";
 import type { ToolDefinition } from "../types.ts";
 
 function getInternalAppUrl(): string {
@@ -412,28 +414,36 @@ ${snippet}
 
     // Local fallback when Next.js server isn't listening on INTERNAL_APP_URL
     const projectDir = path.join(getProjectsDir(), projectName);
-    const targetFile = mainFile || "main.tex";
+    const settings = readProjectSettings(projectName, getProjectsDir());
+    const targetFile =
+      mainFile ||
+      (settings?.compileTarget === "root" && settings?.rootFile ? settings.rootFile : settings?.mainFile) ||
+      "main.tex";
     const fullPath = resolveSafePath(projectName, targetFile);
     if (!fs.existsSync(fullPath)) {
       throw new Error(`File not found: ${targetFile} in ${projectName}`);
     }
     const texcountBin = await findBinaryPath("texcount");
     if (texcountBin) {
-      const { stdout } = await execFileAsync(texcountBin, ["-inc", "-sum", "-1", path.basename(fullPath)], {
+      const detailRes = await execFileAsync(texcountBin, ["-inc", "-sum", "-brief", path.basename(fullPath)], {
         cwd: path.dirname(fullPath),
       });
-      const total = parseInt(stdout.trim().split(/\s+/).pop() || "0", 10);
-      return { ok: true, method: "texcount", mainFile: targetFile, totalWords: total, projectDir };
+      const sumRes = await execFileAsync(texcountBin, ["-inc", "-sum", "-1", path.basename(fullPath)], {
+        cwd: path.dirname(fullPath),
+      }).catch(() => ({ stdout: "" }));
+      const parsed = parseTexcountOutput(detailRes.stdout, sumRes.stdout);
+      return {
+        ok: true,
+        method: "texcount",
+        mainFile: targetFile,
+        ...parsed,
+        detail: detailRes.stdout.trim(),
+        projectDir,
+      };
     }
     const content = fs.readFileSync(fullPath, "utf-8");
-    const words = content
-      .replace(/(^|[^\\])%.*$/gm, "$1")
-      .replace(/\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?/g, " ")
-      .replace(/[{}~\\$&%#_^]/g, " ")
-      .trim()
-      .split(/\s+/)
-      .filter((w) => /[a-zA-Z0-9]/.test(w)).length;
-    return { ok: true, method: "builtin", mainFile: targetFile, totalWords: words };
+    const counts = countLatexWordsFallback(content);
+    return { ok: true, method: "builtin", mainFile: targetFile, ...counts };
   }
 
   throw new Error(`Unknown compile tool: ${name}`);
