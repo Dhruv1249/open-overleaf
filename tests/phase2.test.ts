@@ -13,6 +13,10 @@ import { createTransferTicket, verifyTransferTicket } from "../lib/transfer-toke
 import { allToolDefinitions } from "../lib/mcp/registry.ts";
 import { ensureDefaultRootIfMainTex, readProjectSettings, writeProjectSettings } from "../lib/project-settings.ts";
 import { buildFallbackLatexDiff, injectDiffPreamble } from "../lib/latex-diff.ts";
+import { indexProjectSymbols, parseBibEntries } from "../lib/project-symbols.ts";
+import { maskLatexNonProse } from "../lib/spellcheck.ts";
+import { buildArxivSubmissionBundle, stripLatexCommentsPreserveMagic } from "../lib/arxiv-bundler.ts";
+import { extractZipBuffer } from "../lib/zip.ts";
 
 test("starter templates and project clone skip compiled artifacts", () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oo-phase2-tpl-"));
@@ -217,4 +221,94 @@ test("fallback LaTeX diff generates compilable DIFdel/DIFadd markup and preamble
   const wrapped = injectDiffPreamble(rootDoc);
   assert.ok(wrapped.includes("\\providecommand{\\DIFadd}"));
   assert.ok(wrapped.includes("\\usepackage[normalem]{ulem}"));
+});
+
+test("project symbol indexer extracts cross-file labels, BibTeX metadata, macros, and files", () => {
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), "oo-phase3-sym-"));
+  try {
+    fs.mkdirSync(path.join(tmpProj, "sections"), { recursive: true });
+    fs.mkdirSync(path.join(tmpProj, "figures"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpProj, "main.tex"),
+      `\\newcommand{\\vect}[1]{\\mathbf{#1}}
+\\section{Overview}\\label{sec:overview}
+\\input{sections/method}
+`
+    );
+    fs.writeFileSync(
+      path.join(tmpProj, "sections", "method.tex"),
+      `\\section{Methodology}\\label{sec:method}\n\\includegraphics{figures/arch.png}\n`
+    );
+    fs.writeFileSync(
+      path.join(tmpProj, "references.bib"),
+      `@inproceedings{vaswani2017,\n  author={Vaswani, Ashish},\n  title={Attention Is All You Need},\n  year={2017}\n}\n`
+    );
+    fs.writeFileSync(path.join(tmpProj, "figures", "arch.png"), "png");
+
+    const parsedBib = parseBibEntries(fs.readFileSync(path.join(tmpProj, "references.bib"), "utf-8"), "references.bib");
+    assert.equal(parsedBib.length, 1);
+    assert.equal(parsedBib[0].year, "2017");
+
+    const idx = indexProjectSymbols(tmpProj);
+    assert.ok(idx.labels.some((l) => l.name === "sec:method" && l.file === "sections/method.tex"));
+    assert.ok(idx.citations.some((c) => c.key === "vaswani2017" && c.title.includes("Attention")));
+    assert.ok(idx.commands.some((c) => c.name === "vect" && c.argCount === 1));
+    assert.ok(idx.imageFiles.includes("figures/arch.png"));
+    assert.ok(idx.texFiles.includes("sections/method.tex"));
+  } finally {
+    fs.rmSync(tmpProj, { recursive: true, force: true });
+  }
+});
+
+test("spellcheck LaTeX masker preserves offsets while ignoring math, commands, and cite/ref keys", () => {
+  const sample = "\\section{Intro}\\cite{badkey2025} $\\alpha + badmath$ Normal prose.";
+  const masked = maskLatexNonProse(sample);
+  assert.equal(masked.length, sample.length);
+  assert.ok(!masked.includes("badkey2025"));
+  assert.ok(!masked.includes("badmath"));
+  assert.ok(masked.endsWith("Normal prose."));
+});
+
+test("arXiv submission bundler packages tex, bbl, and referenced graphics while stripping non-essential files", () => {
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), "oo-phase3-arxiv-"));
+  const compileDir = fs.mkdtempSync(path.join(os.tmpdir(), "oo-phase3-arxiv-cmp-"));
+  try {
+    fs.mkdirSync(path.join(tmpProj, "figures"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpProj, "main.tex"),
+      `%!TeX program = pdflatex
+% draft comment line
+\\documentclass{article}
+\\begin{document}
+\\includegraphics{figures/fig1}
+\\end{document}
+`
+    );
+    fs.writeFileSync(path.join(tmpProj, "figures", "fig1.pdf"), "%PDF");
+    fs.writeFileSync(path.join(tmpProj, "figures", "unused.png"), "png");
+    fs.writeFileSync(path.join(tmpProj, "references.bib"), "@article{a, title={b}}");
+    fs.writeFileSync(path.join(compileDir, "main.bbl"), "\\begin{thebibliography}{1}\\end{thebibliography}");
+
+    const stripped = stripLatexCommentsPreserveMagic(fs.readFileSync(path.join(tmpProj, "main.tex"), "utf-8"));
+    assert.ok(stripped.includes("%!TeX program = pdflatex"));
+    assert.ok(!stripped.includes("draft comment line"));
+
+    const bundle = buildArxivSubmissionBundle({
+      projectDir: tmpProj,
+      projectName: "my-paper",
+      mainFile: "main.tex",
+      compileDir,
+      stripComments: true,
+    });
+    assert.equal(bundle.hasBbl, true);
+    const archived = extractZipBuffer(bundle.buffer).map((e) => e.path);
+    assert.ok(archived.includes("main.tex"));
+    assert.ok(archived.includes("main.bbl"));
+    assert.ok(archived.includes("figures/fig1.pdf"));
+    assert.ok(!archived.includes("references.bib"));
+    assert.ok(!archived.includes("figures/unused.png"));
+  } finally {
+    fs.rmSync(tmpProj, { recursive: true, force: true });
+    fs.rmSync(compileDir, { recursive: true, force: true });
+  }
 });

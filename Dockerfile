@@ -51,6 +51,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     git \
     openssh-client \
     chktex \
+    hunspell \
+    hunspell-en-us \
     texlive-fonts-recommended \
     texlive-fonts-extra \
     fonts-liberation \

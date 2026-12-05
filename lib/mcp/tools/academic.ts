@@ -6,6 +6,7 @@ import { appendBibtexIfMissing, fetchBibtexEntry } from "../../bibtex-helper.ts"
 import { auditLatexProject } from "../../project-audit.ts";
 import { readProjectSettings } from "../../project-settings.ts";
 import { compileDiffPdf } from "../../latex-diff.ts";
+import { buildArxivSubmissionBundle } from "../../arxiv-bundler.ts";
 import { createTransferTicket } from "../../transfer-token.ts";
 import type { ToolDefinition } from "../types.ts";
 
@@ -84,6 +85,21 @@ export const academicToolDefinitions: ToolDefinition[] = [
         expiresInHours: { type: "number", description: "Expiration in hours (1 to 720, default: 168 / 7 days)" },
         mainFile: { type: "string", description: "Optional entry .tex file override" },
         publicBaseUrl: { type: "string", description: "Optional public base URL (defaults to PUBLIC_BASE_URL env)" },
+      },
+      required: ["projectName"],
+    },
+  },
+  {
+    name: "export_arxiv_bundle",
+    description:
+      "Builds a clean arXiv/camera-ready submission .zip containing .tex sources, compiled .bbl, style/class files, and referenced figures (excluding .bib/.aux/.log/.mmd), optionally stripping draft comments.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectName: { type: "string", description: "Name of the LaTeX project" },
+        mainFile: { type: "string", description: "Root .tex file (defaults to settings rootFile/mainFile)" },
+        stripComments: { type: "boolean", description: "Strip % draft comments (default: false)" },
+        destinationPath: { type: "string", description: "Optional local path to save the submission .zip" },
       },
       required: ["projectName"],
     },
@@ -261,6 +277,42 @@ export async function handleAcademicTool(name: string, args: Record<string, any>
       rawPdfUrl,
       expiresInHours,
       expiresAt,
+    };
+  }
+
+  if (name === "export_arxiv_bundle") {
+    const projectName = String(args?.projectName);
+    const projectDir = resolveSafePath(projectName, ".");
+    const settings = readProjectSettings(projectName, repoRoot);
+    const mainFile = args?.mainFile ? String(args.mainFile) : settings?.rootFile || settings?.mainFile || "main.tex";
+    const stripComments = Boolean(args?.stripComments);
+
+    const bundle = buildArxivSubmissionBundle({
+      projectDir,
+      projectName,
+      mainFile,
+      compileDir: `/tmp/oo-compile/${projectName}`,
+      stripComments,
+    });
+
+    let savedPath: string | null = null;
+    if (args?.destinationPath) {
+      const dest = path.resolve(String(args.destinationPath));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, bundle.buffer);
+      savedPath = dest;
+    }
+
+    return {
+      success: true,
+      projectName,
+      filename: bundle.filename,
+      sizeBytes: bundle.buffer.length,
+      includedCount: bundle.includedFiles.length,
+      includedFiles: bundle.includedFiles,
+      hasBbl: bundle.hasBbl,
+      savedPath,
+      downloadEndpoint: `/api/projects/${encodeURIComponent(projectName)}/export-arxiv${stripComments ? "?stripComments=1" : ""}`,
     };
   }
 

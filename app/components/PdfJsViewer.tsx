@@ -21,6 +21,10 @@ export interface PdfJsViewerProps {
   headerRightExtra?: React.ReactNode;
 }
 
+interface SearchHit {
+  pageNum: number;
+}
+
 function loadPdfJs(): Promise<any> {
   const win = window as any;
   if (win.pdfjsLib) {
@@ -66,10 +70,15 @@ function loadPdfJs(): Promise<any> {
 interface PageCanvasProps {
   pageNum: number;
   numPages: number;
-  onMount: (pageNum: number, canvas: HTMLCanvasElement | null, wrapper: HTMLDivElement | null) => void;
+  onMount: (
+    pageNum: number,
+    canvas: HTMLCanvasElement | null,
+    wrapper: HTMLDivElement | null,
+    textLayer: HTMLDivElement | null
+  ) => void;
   highlightStyle?: React.CSSProperties | null;
   darkModePdf?: boolean;
-  onDoubleClick?: (pageNum: number, e: React.MouseEvent<HTMLCanvasElement>) => void;
+  onDoubleClick?: (pageNum: number, e: React.MouseEvent<HTMLDivElement>) => void;
 }
 
 function PageCanvas({
@@ -82,11 +91,12 @@ function PageCanvas({
 }: PageCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const textLayerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    onMount(pageNum, canvasRef.current, wrapperRef.current);
+    onMount(pageNum, canvasRef.current, wrapperRef.current, textLayerRef.current);
     return () => {
-      onMount(pageNum, null, null);
+      onMount(pageNum, null, null, null);
     };
   }, [pageNum, onMount]);
 
@@ -112,20 +122,29 @@ function PageCanvas({
           Page {pageNum} of {numPages}
         </div>
       )}
-      <div style={{ position: "relative", display: "inline-block" }}>
+      <div
+        onDoubleClick={(e) => onDoubleClick?.(pageNum, e)}
+        title={onDoubleClick ? "Select text or double-click to jump to LaTeX source (SyncTeX)" : undefined}
+        style={{
+          position: "relative",
+          display: "inline-block",
+          boxShadow: "0 2px 10px rgba(0, 0, 0, 0.35)",
+          borderRadius: 2,
+          overflow: "hidden",
+        }}
+      >
         <canvas
           ref={canvasRef}
-          onDoubleClick={(e) => onDoubleClick?.(pageNum, e)}
-          title={onDoubleClick ? "Double-click to jump to LaTeX source (SyncTeX)" : undefined}
           style={{
             display: "block",
             background: "#ffffff",
-            boxShadow: "0 2px 10px rgba(0, 0, 0, 0.35)",
-            borderRadius: 2,
-            cursor: onDoubleClick ? "crosshair" : "default",
             filter: darkModePdf ? "invert(0.9) hue-rotate(180deg)" : "none",
             transition: "filter 160ms ease",
           }}
+        />
+        <div
+          ref={textLayerRef}
+          className="oo-pdf-text-layer"
         />
         {highlightStyle && (
           <div
@@ -147,8 +166,8 @@ function PageCanvas({
 }
 
 /**
- * Unified PDF.js viewer with HiDPI rendering, page jump, zoom, dark-invert mode,
- * forward SyncTeX highlight box, and double-click inverse SyncTeX callback.
+ * Unified PDF.js viewer with HiDPI rendering, selectable text layer, Ctrl+F text search,
+ * 1-Up / 2-Up spread toggle, page jump, zoom, dark-invert mode, and bidirectional SyncTeX.
  */
 export default function PdfJsViewer({
   pdfUrl,
@@ -165,13 +184,23 @@ export default function PdfJsViewer({
   const [numPages, setNumPages] = useState<number>(0);
   const [pageInput, setPageInput] = useState<string>("1");
   const [scaleMultiplier, setScaleMultiplier] = useState<number>(1.0);
+  const [spreadMode, setSpreadMode] = useState<"single" | "double">("single");
   const [activeHighlight, setActiveHighlight] = useState<SynctexHighlightBox | null>(null);
   const [pageScales, setPageScales] = useState<Record<number, { scale: number; ptWidth: number; ptHeight: number }>>({});
 
+  // PDF text search state
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findHits, setFindHits] = useState<SearchHit[]>([]);
+  const [findIndex, setFindIndex] = useState(0);
+
+  const pdfjsLibRef = useRef<any>(null);
   const pdfDocRef = useRef<any>(null);
   const renderTasksRef = useRef<{ [pageIndex: number]: any }>({});
   const canvasRefs = useRef<{ [pageIndex: number]: HTMLCanvasElement | null }>({});
   const wrapperRefs = useRef<{ [pageIndex: number]: HTMLDivElement | null }>({});
+  const textLayerRefs = useRef<{ [pageIndex: number]: HTMLDivElement | null }>({});
+  const findInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let isCancelled = false;
@@ -188,6 +217,7 @@ export default function PdfJsViewer({
     loadPdfJs()
       .then((pdfjs) => {
         if (isCancelled) return null;
+        pdfjsLibRef.current = pdfjs;
         const loadingTask = pdfjs.getDocument({
           url: pdfUrl,
           withCredentials: true,
@@ -219,6 +249,22 @@ export default function PdfJsViewer({
     };
   }, [pdfUrl, pdfKey]);
 
+  const highlightTextLayerMatches = useCallback((textLayer: HTMLDivElement | null, query: string) => {
+    if (!textLayer) return;
+    const needle = query.trim().toLowerCase();
+    const spans = textLayer.querySelectorAll("span");
+    spans.forEach((span) => {
+      const el = span as HTMLElement;
+      const txt = (el.textContent || "").toLowerCase();
+      if (needle && txt.includes(needle)) {
+        el.style.background = "rgba(250, 204, 21, 0.42)";
+        el.style.borderRadius = "2px";
+      } else {
+        el.style.background = "transparent";
+      }
+    });
+  }, []);
+
   const renderPage = useCallback(
     async (pageNumber: number, canvas: HTMLCanvasElement) => {
       const doc = pdfDocRef.current;
@@ -236,7 +282,8 @@ export default function PdfJsViewer({
         const containerWidth = containerRef.current.clientWidth || window.innerWidth;
         const unscaledViewport = page.getViewport({ scale: 1.0 });
 
-        const availableWidth = Math.max(containerWidth - 36, 260);
+        const cols = spreadMode === "double" ? 2 : 1;
+        const availableWidth = Math.max((containerWidth - (cols === 2 ? 56 : 36)) / cols, 220);
         const fitScale = availableWidth / unscaledViewport.width;
         const targetScale = fitScale * scaleMultiplier;
 
@@ -265,24 +312,42 @@ export default function PdfJsViewer({
         renderTasksRef.current[pageNumber] = renderTask;
         await renderTask.promise;
         delete renderTasksRef.current[pageNumber];
+
+        const textLayer = textLayerRefs.current[pageNumber];
+        const pdfjs = pdfjsLibRef.current;
+        if (textLayer && pdfjs && typeof pdfjs.renderTextLayer === "function") {
+          textLayer.innerHTML = "";
+          textLayer.style.width = `${Math.floor(viewport.width)}px`;
+          textLayer.style.height = `${Math.floor(viewport.height)}px`;
+          textLayer.style.setProperty("--scale-factor", String(viewport.scale));
+          const textContent = await page.getTextContent();
+          const tTask = pdfjs.renderTextLayer({
+            textContentSource: textContent,
+            container: textLayer,
+            viewport,
+            textDivs: [],
+          });
+          if (tTask?.promise) await tTask.promise;
+          if (findQuery.trim()) {
+            highlightTextLayerMatches(textLayer, findQuery);
+          }
+        }
       } catch (err: any) {
         if (err?.name !== "RenderingCancelledException") {
           console.warn(`Render error on page ${pageNumber}:`, err);
         }
       }
     },
-    [scaleMultiplier]
+    [scaleMultiplier, spreadMode, findQuery, highlightTextLayerMatches]
   );
 
   useEffect(() => {
     if (loading || !numPages || !pdfDocRef.current) return;
     for (let p = 1; p <= numPages; p++) {
       const canvas = canvasRefs.current[p];
-      if (canvas) {
-        renderPage(p, canvas);
-      }
+      if (canvas) renderPage(p, canvas);
     }
-  }, [loading, numPages, scaleMultiplier, renderPage]);
+  }, [loading, numPages, scaleMultiplier, spreadMode, renderPage]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -311,18 +376,72 @@ export default function PdfJsViewer({
     if (!highlightBox) return;
     setActiveHighlight(highlightBox);
     setPageInput(String(highlightBox.page));
-    const wrapper = wrapperRefs.current[highlightBox.page];
-    if (wrapper) {
-      wrapper.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
+    wrapperRefs.current[highlightBox.page]?.scrollIntoView({ behavior: "smooth", block: "center" });
     const timer = setTimeout(() => setActiveHighlight(null), 4000);
     return () => clearTimeout(timer);
   }, [highlightBox]);
 
+  // Search PDF pages when findQuery changes
+  useEffect(() => {
+    let active = true;
+    const doc = pdfDocRef.current;
+    const needle = findQuery.trim().toLowerCase();
+
+    for (let p = 1; p <= numPages; p++) {
+      highlightTextLayerMatches(textLayerRefs.current[p], findQuery);
+    }
+
+    if (!doc || !needle) {
+      setFindHits([]);
+      setFindIndex(0);
+      return;
+    }
+
+    const searchAll = async () => {
+      const hits: SearchHit[] = [];
+      for (let p = 1; p <= doc.numPages; p++) {
+        try {
+          const page = await doc.getPage(p);
+          const tc = await page.getTextContent();
+          const fullText = tc.items.map((it: any) => it.str || "").join(" ").toLowerCase();
+          if (fullText.includes(needle)) {
+            hits.push({ pageNum: p });
+          }
+        } catch {}
+      }
+      if (!active) return;
+      setFindHits(hits);
+      setFindIndex(0);
+      if (hits.length > 0) {
+        wrapperRefs.current[hits[0].pageNum]?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    };
+    const timer = setTimeout(searchAll, 160);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [findQuery, numPages, highlightTextLayerMatches]);
+
+  const stepFindHit = (delta: number) => {
+    if (!findHits.length) return;
+    const nextIdx = (findIndex + delta + findHits.length) % findHits.length;
+    setFindIndex(nextIdx);
+    const p = findHits[nextIdx].pageNum;
+    setPageInput(String(p));
+    wrapperRefs.current[p]?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
   const handlePageMount = useCallback(
-    (pageNum: number, canvas: HTMLCanvasElement | null, wrapper: HTMLDivElement | null) => {
+    (
+      pageNum: number,
+      canvas: HTMLCanvasElement | null,
+      wrapper: HTMLDivElement | null,
+      textLayer: HTMLDivElement | null
+    ) => {
       canvasRefs.current[pageNum] = canvas;
       wrapperRefs.current[pageNum] = wrapper;
+      textLayerRefs.current[pageNum] = textLayer;
       if (canvas && !loading && pdfDocRef.current) {
         renderPage(pageNum, canvas);
       }
@@ -330,11 +449,10 @@ export default function PdfJsViewer({
     [loading, renderPage]
   );
 
-  const handleDoubleClickCanvas = useCallback(
-    (pageNum: number, e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleDoubleClickSurface = useCallback(
+    (pageNum: number, e: React.MouseEvent<HTMLDivElement>) => {
       if (!onDoubleClickPoint) return;
-      const canvas = e.currentTarget;
-      const rect = canvas.getBoundingClientRect();
+      const rect = e.currentTarget.getBoundingClientRect();
       const metrics = pageScales[pageNum];
       if (!metrics || !rect.width || !rect.height) return;
 
@@ -356,6 +474,14 @@ export default function PdfJsViewer({
   return (
     <div
       ref={containerRef}
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          setFindOpen(true);
+          setTimeout(() => findInputRef.current?.focus(), 20);
+        }
+      }}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -363,8 +489,33 @@ export default function PdfJsViewer({
         width: "100%",
         background: "var(--surface-canvas, #0d1117)",
         overflow: "hidden",
+        outline: "none",
       }}
     >
+      <style>{`
+        .oo-pdf-text-layer {
+          position: absolute;
+          inset: 0;
+          overflow: hidden;
+          line-height: 1;
+          user-select: text;
+          -webkit-user-select: text;
+          z-index: 2;
+        }
+        .oo-pdf-text-layer span,
+        .oo-pdf-text-layer br {
+          color: transparent;
+          position: absolute;
+          white-space: pre;
+          cursor: text;
+          transform-origin: 0% 0%;
+        }
+        .oo-pdf-text-layer ::selection {
+          background: rgba(56, 139, 253, 0.35);
+          color: transparent;
+        }
+      `}</style>
+
       {/* Toolbar */}
       <div
         style={{
@@ -375,7 +526,7 @@ export default function PdfJsViewer({
           background: "var(--surface-panel, #161b22)",
           borderBottom: "1px solid var(--border-subtle, #2d333b)",
           flexShrink: 0,
-          gap: 8,
+          gap: 6,
           flexWrap: "wrap",
         }}
       >
@@ -397,7 +548,7 @@ export default function PdfJsViewer({
               if (Number.isFinite(n) && n >= 1 && n <= numPages) jumpToPage(n);
             }}
             style={{
-              width: 44,
+              width: 42,
               padding: "2px 4px",
               fontSize: "0.75rem",
               fontFamily: "var(--font-mono, monospace)",
@@ -418,9 +569,30 @@ export default function PdfJsViewer({
           >
             / {loading ? "…" : numPages}
           </span>
+          <button
+            type="button"
+            onClick={() => {
+              setFindOpen((v) => !v);
+              setTimeout(() => findInputRef.current?.focus(), 20);
+            }}
+            className={`btn-sm ${findOpen ? "btn-primary" : ""}`}
+            style={{ fontSize: "0.72rem", padding: "2px 7px" }}
+            title="Search text in PDF (Ctrl+F)"
+          >
+            Find
+          </button>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          <button
+            type="button"
+            onClick={() => setSpreadMode((m) => (m === "single" ? "double" : "single"))}
+            className={`btn-sm ${spreadMode === "double" ? "btn-primary" : ""}`}
+            style={{ fontSize: "0.72rem", padding: "2px 7px" }}
+            title="Toggle 1-page / 2-page spread layout"
+          >
+            {spreadMode === "double" ? "2-Up" : "1-Up"}
+          </button>
           {onToggleDarkModePdf && (
             <button
               type="button"
@@ -442,7 +614,7 @@ export default function PdfJsViewer({
             onClick={() => setScaleMultiplier((s) => Math.max(0.5, +(s - 0.15).toFixed(2)))}
             disabled={scaleMultiplier <= 0.5}
             className="btn-sm"
-            style={{ padding: "2px 8px" }}
+            style={{ padding: "2px 7px" }}
             title="Zoom out"
           >
             -
@@ -451,7 +623,7 @@ export default function PdfJsViewer({
             type="button"
             onClick={() => setScaleMultiplier(1.0)}
             className="btn-sm"
-            style={{ padding: "2px 6px", minWidth: 46, fontSize: "0.72rem" }}
+            style={{ padding: "2px 6px", minWidth: 44, fontSize: "0.72rem" }}
             title="Reset zoom to fit width"
           >
             {Math.round(scaleMultiplier * 100)}%
@@ -461,7 +633,7 @@ export default function PdfJsViewer({
             onClick={() => setScaleMultiplier((s) => Math.min(3.0, +(s + 0.15).toFixed(2)))}
             disabled={scaleMultiplier >= 3.0}
             className="btn-sm"
-            style={{ padding: "2px 8px" }}
+            style={{ padding: "2px 7px" }}
             title="Zoom in"
           >
             +
@@ -469,6 +641,65 @@ export default function PdfJsViewer({
           {headerRightExtra}
         </div>
       </div>
+
+      {/* Find-in-PDF bar */}
+      {findOpen && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "5px 10px",
+            background: "var(--surface-panel, #161b22)",
+            borderBottom: "1px solid var(--border-subtle, #2d333b)",
+            fontSize: "0.75rem",
+          }}
+        >
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") stepFindHit(e.shiftKey ? -1 : 1);
+              if (e.key === "Escape") {
+                setFindOpen(false);
+                setFindQuery("");
+              }
+            }}
+            placeholder="Find text in PDF…"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              padding: "3px 8px",
+              fontSize: "0.76rem",
+              background: "var(--surface-input, #0d1117)",
+              color: "var(--quill, #e6edf3)",
+              border: "1px solid var(--border-subtle, #2d333b)",
+              borderRadius: 4,
+            }}
+          />
+          <span style={{ color: "var(--quill-muted)", fontFamily: "var(--font-mono)", fontSize: "0.72rem" }}>
+            {findHits.length > 0 ? `${findIndex + 1}/${findHits.length} pg` : findQuery ? "0 matches" : ""}
+          </span>
+          <button type="button" className="btn-sm" onClick={() => stepFindHit(-1)} disabled={!findHits.length}>
+            ↑
+          </button>
+          <button type="button" className="btn-sm" onClick={() => stepFindHit(1)} disabled={!findHits.length}>
+            ↓
+          </button>
+          <button
+            type="button"
+            className="btn-sm"
+            onClick={() => {
+              setFindOpen(false);
+              setFindQuery("");
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Scrollable canvas stack */}
       <div
@@ -478,9 +709,11 @@ export default function PdfJsViewer({
           overflowX: "auto",
           WebkitOverflowScrolling: "touch",
           padding: "16px 8px 40px",
-          display: "flex",
+          display: spreadMode === "double" && numPages > 1 ? "grid" : "flex",
+          gridTemplateColumns: spreadMode === "double" && numPages > 1 ? "repeat(2, minmax(0, 1fr))" : undefined,
           flexDirection: "column",
           alignItems: "center",
+          justifyItems: "center",
           gap: 16,
         }}
       >
@@ -570,7 +803,7 @@ export default function PdfJsViewer({
                 onMount={handlePageMount}
                 highlightStyle={hlStyle}
                 darkModePdf={darkModePdf}
-                onDoubleClick={onDoubleClickPoint ? handleDoubleClickCanvas : undefined}
+                onDoubleClick={onDoubleClickPoint ? handleDoubleClickSurface : undefined}
               />
             );
           })}

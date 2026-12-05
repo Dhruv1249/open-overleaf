@@ -469,6 +469,21 @@ function PdfPanel({
                       ✓ Pre-flight Project Audit
                     </div>
                   )}
+                  {project && (
+                    <div
+                      className="ctx-menu-item"
+                      onClick={() => {
+                        setCompileMenuOpen(false);
+                        const mf = targetFile || "main.tex";
+                        const a = document.createElement("a");
+                        a.href = `/api/projects/${encodeURIComponent(project)}/export-arxiv?mainFile=${encodeURIComponent(mf)}`;
+                        a.download = `${project}-arxiv-submission.zip`;
+                        a.click();
+                      }}
+                    >
+                      📦 Export arXiv Bundle (.zip)
+                    </div>
+                  )}
                   {onShareProject && (
                     <div className="ctx-menu-item" onClick={() => { setCompileMenuOpen(false); onShareProject(); }}>
                       🔗 Create Read-Only Share Link

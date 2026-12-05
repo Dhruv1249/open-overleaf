@@ -539,6 +539,41 @@ function TreeItem(props: TreeItemProps) {
   );
 }
 
+const treeMemoryCache = new Map<string, { root: Entry[]; dirs: Map<string, Entry[]> }>();
+
+function buildTreeMapsFromRecursive(allEntries: Entry[]): { root: Entry[]; dirs: Map<string, Entry[]> } {
+  const dirs = new Map<string, Entry[]>();
+  const root: Entry[] = [];
+
+  for (const entry of allEntries) {
+    const slashIdx = entry.path.lastIndexOf("/");
+    if (slashIdx === -1) {
+      root.push(entry);
+    } else {
+      const parentDir = entry.path.slice(0, slashIdx);
+      let list = dirs.get(parentDir);
+      if (!list) {
+        list = [];
+        dirs.set(parentDir, list);
+      }
+      list.push(entry);
+    }
+  }
+
+  const sortEntries = (arr: Entry[]) =>
+    arr.sort((a, b) => {
+      if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+  sortEntries(root);
+  for (const list of dirs.values()) {
+    sortEntries(list);
+  }
+
+  return { root, dirs };
+}
+
 // ── Main component ────────────────────────────────────────────────────────────
 export default function ProjectTree({
   project, selectedFile, onSelect,
@@ -552,11 +587,12 @@ export default function ProjectTree({
   onSetRootFile: (path: string) => void;
   refreshTrigger?: number;
 }) {
-  const [rootEntries, setRootEntries] = useState<Entry[] | null>(null);
-  const [rootLoading, setRootLoading] = useState(true);
+  const initialCached = treeMemoryCache.get(project) || null;
+  const [rootEntries, setRootEntries] = useState<Entry[] | null>(initialCached?.root ?? null);
+  const [rootLoading, setRootLoading] = useState(!initialCached);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
-  const [dirContents,  setDirContents]  = useState<Map<string, Entry[]>>(new Map());
-  const [loadingDirs,  setLoadingDirs]  = useState<Set<string>>(new Set());
+  const [dirContents,  setDirContents]  = useState<Map<string, Entry[]>>(initialCached?.dirs ?? new Map());
+  const [loadingDirs]                   = useState<Set<string>>(new Set());
 
   // Multi-selection state
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
@@ -591,53 +627,84 @@ export default function ProjectTree({
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef    = useRef<HTMLInputElement | null>(null);
 
-  // ── Load root ──────────────────────────────────────────────────────────────
-  const loadRoot = useCallback(async () => {
-    setRootLoading(true);
+  // ── Instant single-shot recursive tree load with memory/session cache ─────
+  const loadFullTree = useCallback(async (opts?: { silent?: boolean }) => {
+    const cacheKey = `oo-tree-cache:${project}`;
+    let hasShownCached = treeMemoryCache.has(project);
+
+    if (!hasShownCached && typeof window !== "undefined") {
+      try {
+        const raw = sessionStorage.getItem(cacheKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Entry[];
+          if (Array.isArray(parsed)) {
+            const built = buildTreeMapsFromRecursive(parsed);
+            treeMemoryCache.set(project, built);
+            setRootEntries(built.root);
+            setDirContents(built.dirs);
+            setRootLoading(false);
+            hasShownCached = true;
+          }
+        }
+      } catch {}
+    }
+
+    if (!opts?.silent && !hasShownCached) {
+      setRootLoading(true);
+    }
+
     try {
-      const res  = await fetch(`/api/projects/${encodeURIComponent(project)}/tree`);
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/tree?recursive=true`);
       const data = await res.json();
-      if (data.ok) setRootEntries(data.entries || []);
-      else throw new Error(data.error);
+      if (!data.ok) throw new Error(data.error);
+      const entries: Entry[] = Array.isArray(data.entries) ? data.entries : [];
+      const built = buildTreeMapsFromRecursive(entries);
+      treeMemoryCache.set(project, built);
+      if (typeof window !== "undefined") {
+        try { sessionStorage.setItem(cacheKey, JSON.stringify(entries)); } catch {}
+      }
+      setRootEntries(built.root);
+      setDirContents(built.dirs);
     } catch (e: any) {
       console.error("Tree load:", e);
-      setRootEntries([]);
-    } finally { setRootLoading(false); }
-  }, [project]);
-
-  useEffect(() => { loadRoot(); }, [loadRoot]);
-
-  // ── Load dir ───────────────────────────────────────────────────────────────
-  const loadDir = useCallback(async (dirPath: string) => {
-    setLoadingDirs((p) => new Set(p).add(dirPath));
-    try {
-      const res  = await fetch(`/api/projects/${encodeURIComponent(project)}/tree?path=${encodeURIComponent(dirPath)}`);
-      const data = await res.json();
-      if (data.ok) setDirContents((p) => new Map(p).set(dirPath, data.entries || []));
-    } catch (e) { console.error("Dir load:", e); }
-    finally {
-      setLoadingDirs((p) => { const n = new Set(p); n.delete(dirPath); return n; });
+      if (!hasShownCached) setRootEntries([]);
+    } finally {
+      setRootLoading(false);
     }
   }, [project]);
 
-  // ── Toggle dir ─────────────────────────────────────────────────────────────
+  const initialMountRef = useRef(true);
+  useEffect(() => {
+    const cached = treeMemoryCache.get(project);
+    if (cached) {
+      setRootEntries(cached.root);
+      setDirContents(cached.dirs);
+      setRootLoading(false);
+    }
+    loadFullTree({ silent: Boolean(cached) });
+  }, [project, loadFullTree]);
+
+  // ── Toggle dir (0ms instant from preloaded recursive tree) ─────────────────
   const handleToggleDir = useCallback((path: string) => {
     setExpandedDirs((prev) => {
       const next = new Set(prev);
       if (next.has(path)) { next.delete(path); }
-      else { next.add(path); if (!dirContents.has(path)) loadDir(path); }
+      else { next.add(path); }
       return next;
     });
-  }, [dirContents, loadDir]);
+  }, []);
 
-  // ── Refresh ────────────────────────────────────────────────────────────────
+  // ── Refresh (silent background update — never flashes loading skeleton) ────
   const refreshTree = useCallback(async () => {
-    await loadRoot();
-    for (const d of expandedDirs) await loadDir(d);
-  }, [loadRoot, loadDir, expandedDirs]);
+    await loadFullTree({ silent: true });
+  }, [loadFullTree]);
 
   useEffect(() => {
-    if (refreshTrigger !== undefined) {
+    if (initialMountRef.current) {
+      initialMountRef.current = false;
+      return;
+    }
+    if (refreshTrigger !== undefined && refreshTrigger > 0) {
       refreshTree();
     }
   }, [refreshTrigger, refreshTree]);

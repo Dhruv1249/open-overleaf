@@ -3,8 +3,25 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import EditorMono, { DiffEditor } from "@monaco-editor/react";
 import { diffLines } from "diff";
-import { LATEX_COMMANDS, ENVIRONMENTS, PACKAGES, DOCUMENT_CLASSES, type LatexCompletion } from "../lib/latex-completions";
+import {
+  LATEX_COMMANDS,
+  ENVIRONMENTS,
+  PACKAGES,
+  DOCUMENT_CLASSES,
+  BIBTEX_SNIPPETS,
+  type LatexCompletion,
+} from "../lib/latex-completions";
 import { parseDocumentCommands, buildInsertText, type ParsedCommand } from "../lib/latex-doc-parser";
+import {
+  DEFAULT_EDITOR_PREFS,
+  extractMathAtCursor,
+  MathPreviewStrip,
+  SymbolPalettePopover,
+  TableImporterModal,
+  type EditorPreferences,
+} from "./MathTableTools";
+import type { ProjectSymbolsIndex } from "@/lib/project-symbols";
+import type { SpellIssue } from "@/lib/spellcheck";
 
 const ACCEPT_COMMAND_ID = "open-overleaf.acceptHunk";
 const REJECT_COMMAND_ID = "open-overleaf.rejectHunk";
@@ -186,23 +203,165 @@ function registerProvidersOnce(monaco: any, getModel: () => any, getLsp: () => L
     Module:   CIK.Module,
   };
 
-  // ── LaTeX command & environment completions ───────────────────────────────
+  // ── LaTeX command, citation, ref, path & environment completions ──────────
   monaco.languages.registerCompletionItemProvider("latex", {
-    triggerCharacters: ["\\", "{"],
+    triggerCharacters: ["\\", "{", ",", "/"],
     provideCompletionItems: (model: any, position: any) => {
-      const lineText  = model.getLineContent(position.lineNumber);
+      const lineText = model.getLineContent(position.lineNumber);
       const textToCursor = lineText.slice(0, position.column - 1);
+      const projectSymbols = ((window as any).__ooProjectSymbols ?? null) as ProjectSymbolsIndex | null;
+
+      // Helper for brace argument token replacement range (after '{' or ',')
+      const getBraceTokenRange = (capturedTail: string) => {
+        const lastComma = capturedTail.lastIndexOf(",");
+        const afterComma = lastComma >= 0 ? capturedTail.slice(lastComma + 1) : capturedTail;
+        const trimmedStart = afterComma.replace(/^\s+/, "");
+        const startColumn = Math.max(1, position.column - trimmedStart.length);
+        return {
+          typed: trimmedStart.toLowerCase(),
+          range: {
+            startLineNumber: position.lineNumber,
+            endLineNumber: position.lineNumber,
+            startColumn,
+            endColumn: position.column,
+          },
+        };
+      };
+
+      // ── Context: inside \cite{...}, \citep{...}, \citet{...}, etc. ─────────
+      const citeCtx = textToCursor.match(/\\(?:[a-zA-Z]*cite[a-zA-Z]*)\*?(?:\[[^\]]*\])*\{([^}]*)$/);
+      if (citeCtx && projectSymbols?.citations?.length) {
+        const { typed, range } = getBraceTokenRange(citeCtx[1]);
+        const matched = projectSymbols.citations.filter((c) => {
+          if (!typed) return true;
+          const hay = `${c.key} ${c.author} ${c.title} ${c.year}`.toLowerCase();
+          return hay.includes(typed);
+        });
+        return {
+          suggestions: matched.map((c, idx) => ({
+            label: c.key,
+            filterText: `${c.key} ${c.author} ${c.title} ${c.year}`,
+            kind: CIK.Reference ?? CIK.Value,
+            detail: `${c.author ? c.author.split(",")[0] : c.entryType}${c.year ? ` (${c.year})` : ""} · ${c.file}`,
+            documentation: c.title ? { value: `**${c.title}**\n\n${c.author || ""}`, isTrusted: true } : undefined,
+            insertText: c.key,
+            range,
+            sortText: c.key.toLowerCase().startsWith(typed)
+              ? `0${c.key}`
+              : `1${String(idx).padStart(4, "0")}${c.key}`,
+          })),
+        };
+      }
+
+      // ── Context: inside \ref{...}, \eqref{...}, \autoref{...}, \cref{...} ─
+      const refCtx = textToCursor.match(/\\(?:auto|eq|page|name|c|C)?ref\*?\{([^}]*)$/);
+      if (refCtx) {
+        const { typed, range } = getBraceTokenRange(refCtx[1]);
+        const labelMap = new Map<string, { name: string; file: string; line: number; context: string }>();
+
+        // Include live labels from unsaved editor buffer first
+        const docLines = model.getValue().split("\n");
+        let recentCtx = "";
+        for (let i = 0; i < docLines.length; i++) {
+          const sec = docLines[i].match(/\\(?:section|subsection|caption)\*?\{([^}]+)\}/);
+          if (sec) recentCtx = sec[1];
+          for (const m of docLines[i].matchAll(/\\label\{([^}]+)\}/g)) {
+            const lbl = m[1].trim();
+            labelMap.set(lbl, { name: lbl, file: "current file", line: i + 1, context: recentCtx || docLines[i].trim() });
+          }
+        }
+        for (const lbl of projectSymbols?.labels || []) {
+          if (!labelMap.has(lbl.name)) labelMap.set(lbl.name, lbl);
+        }
+
+        const matched = Array.from(labelMap.values()).filter((l) =>
+          !typed || l.name.toLowerCase().includes(typed) || l.context.toLowerCase().includes(typed)
+        );
+        return {
+          suggestions: matched.map((l) => ({
+            label: l.name,
+            filterText: `${l.name} ${l.context}`,
+            kind: CIK.Constant,
+            detail: `${l.file}:${l.line}`,
+            documentation: l.context ? { value: l.context, isTrusted: true } : undefined,
+            insertText: l.name,
+            range,
+            sortText: l.name.toLowerCase().startsWith(typed) ? `0${l.name}` : `1${l.name}`,
+          })),
+        };
+      }
+
+      // ── Context: inside \includegraphics[...]{...} → image files ─────────
+      const imgCtx = textToCursor.match(/\\includegraphics(?:\[[^\]]*\])?\{([^}]*)$/);
+      if (imgCtx && projectSymbols?.imageFiles?.length) {
+        const { typed, range } = getBraceTokenRange(imgCtx[1]);
+        const matched = projectSymbols.imageFiles.filter((p) => !typed || p.toLowerCase().includes(typed));
+        return {
+          suggestions: matched.map((p) => ({
+            label: p,
+            filterText: p,
+            kind: CIK.File ?? CIK.Value,
+            detail: "project image asset",
+            insertText: p,
+            range,
+            sortText: p.toLowerCase().startsWith(typed) ? `0${p}` : `1${p}`,
+          })),
+        };
+      }
+
+      // ── Context: inside \input{...} / \include{...} / \subfile{...} ───────
+      const inputCtx = textToCursor.match(/\\(?:input|include|subfile)\{([^}]*)$/);
+      if (inputCtx && projectSymbols?.texFiles?.length) {
+        const { typed, range } = getBraceTokenRange(inputCtx[1]);
+        const matched = projectSymbols.texFiles.filter((p) => !typed || p.toLowerCase().includes(typed));
+        return {
+          suggestions: matched.map((p) => {
+            const withoutExt = p.replace(/\.tex$/i, "");
+            return {
+              label: withoutExt,
+              filterText: p,
+              kind: CIK.File ?? CIK.Module,
+              detail: p,
+              insertText: withoutExt,
+              range,
+              sortText: p.toLowerCase().startsWith(typed) ? `0${p}` : `1${p}`,
+            };
+          }),
+        };
+      }
+
+      // ── Context: inside \bibliography{...} / \addbibresource{...} ─────────
+      const bibCtx = textToCursor.match(/\\(?:bibliography|addbibresource)\{([^}]*)$/);
+      if (bibCtx && projectSymbols?.bibFiles?.length) {
+        const isResource = bibCtx[0].startsWith("\\addbibresource");
+        const { typed, range } = getBraceTokenRange(bibCtx[1]);
+        const matched = projectSymbols.bibFiles.filter((p) => !typed || p.toLowerCase().includes(typed));
+        return {
+          suggestions: matched.map((p) => {
+            const val = isResource ? p : p.replace(/\.bib$/i, "");
+            return {
+              label: val,
+              filterText: p,
+              kind: CIK.File ?? CIK.Module,
+              detail: p,
+              insertText: val,
+              range,
+              sortText: val,
+            };
+          }),
+        };
+      }
 
       // ── Context: inside \begin{...} or \end{...} → show environments ────
       const envCtx = textToCursor.match(/\\(?:begin|end)\{([^}]*)$/);
       if (envCtx) {
         const typed = envCtx[1].toLowerCase();
-        // Parse document for custom environments too
         const docEnvs = parseDocumentCommands(model.getValue())
           .filter((c: ParsedCommand) => c.isEnv)
           .map((c: ParsedCommand) => c.name);
-        const allEnvs = [...new Set([...ENVIRONMENTS.map((e: { name: string }) => e.name), ...docEnvs])];
-        const matchedEnvs = allEnvs.filter(e => e.toLowerCase().startsWith(typed));
+        const projEnvs = (projectSymbols?.commands || []).filter((c) => c.isEnv).map((c) => c.name);
+        const allEnvs = [...new Set([...docEnvs, ...projEnvs, ...ENVIRONMENTS.map((e: { name: string }) => e.name)])];
+        const matchedEnvs = allEnvs.filter((e) => e.toLowerCase().includes(typed));
         const wordInfo = model.getWordUntilPosition(position);
         const range = {
           startLineNumber: position.lineNumber, endLineNumber: position.lineNumber,
@@ -211,9 +370,8 @@ function registerProvidersOnce(monaco: any, getModel: () => any, getLsp: () => L
         return {
           suggestions: matchedEnvs.map((name) => {
             const envDef = ENVIRONMENTS.find((e: { name: string }) => e.name === name);
-            const isDocEnv = docEnvs.includes(name) && !ENVIRONMENTS.find((e: { name: string }) => e.name === name);
+            const isDocEnv = docEnvs.includes(name) && !envDef;
             const bodySnip = envDef?.insertBody ?? "  $0";
-            // Snippet: environment name expanded with body template
             const insertText = envCtx[0].startsWith("\\begin")
               ? `${name}}\n${bodySnip}\n\\end{${name}}`
               : `${name}}`;
@@ -225,7 +383,9 @@ function registerProvidersOnce(monaco: any, getModel: () => any, getLsp: () => L
               insertText: insertText,
               insertTextRules: CITR,
               range,
-              sortText: isDocEnv ? `0${name}` : `1${name}`,
+              sortText: name.toLowerCase().startsWith(typed)
+                ? (isDocEnv ? `0${name}` : `1${name}`)
+                : `2${name}`,
             };
           }),
         };
@@ -242,11 +402,12 @@ function registerProvidersOnce(monaco: any, getModel: () => any, getLsp: () => L
         };
         return {
           suggestions: PACKAGES
-          .filter((p: string) => p.toLowerCase().startsWith(typed))
-          .map((p: string) => ({
+            .filter((p: string) => p.toLowerCase().includes(typed))
+            .map((p: string) => ({
               label: p, filterText: p, insertText: p,
               kind: CIK.Module, detail: "package",
-              range, sortText: p,
+              range,
+              sortText: p.toLowerCase().startsWith(typed) ? `0${p}` : `1${p}`,
             })),
         };
       }
@@ -262,20 +423,20 @@ function registerProvidersOnce(monaco: any, getModel: () => any, getLsp: () => L
         };
         return {
           suggestions: DOCUMENT_CLASSES
-          .filter((c: string) => c.toLowerCase().startsWith(typed))
-          .map((c: string) => ({
+            .filter((c: string) => c.toLowerCase().includes(typed))
+            .map((c: string) => ({
               label: c, filterText: c, insertText: c,
               kind: CIK.Class, detail: "document class",
-              range, sortText: c,
+              range,
+              sortText: c.toLowerCase().startsWith(typed) ? `0${c}` : `1${c}`,
             })),
         };
       }
 
       // ── Context: command after \ ─────────────────────────────────────────
-      // Only trigger when the char just before the typed word is `\`
       const wordInfo = model.getWordUntilPosition(position);
-      const wordStart = wordInfo.startColumn; // 1-indexed
-      const charBeforeWord = lineText[wordStart - 2]; // 0-indexed char before word
+      const wordStart = wordInfo.startColumn;
+      const charBeforeWord = lineText[wordStart - 2];
       if (charBeforeWord !== "\\" && wordInfo.word === "") return { suggestions: [] };
 
       const prefix = wordInfo.word.toLowerCase();
@@ -284,26 +445,28 @@ function registerProvidersOnce(monaco: any, getModel: () => any, getLsp: () => L
         startColumn: wordInfo.startColumn, endColumn: wordInfo.endColumn,
       };
 
-      // Parse user-defined commands from this document
       const docCmds = parseDocumentCommands(model.getValue()).filter((c: ParsedCommand) => !c.isEnv);
+      const docCmdNames = new Set(docCmds.map((c) => c.name));
+      const projectCmds = (projectSymbols?.commands || []).filter((c) => !c.isEnv && !docCmdNames.has(c.name));
 
-      // Build user-command suggestions (show first)
-      const userSuggestions = docCmds
-        .filter((c: ParsedCommand) => c.name.toLowerCase().startsWith(prefix))
-        .map((c: ParsedCommand) => ({
+      const userSuggestions = [
+        ...docCmds.map((c) => ({ ...c, sourceLabel: "user-defined" })),
+        ...projectCmds.map((c) => ({ ...c, sourceLabel: c.file })),
+      ]
+        .filter((c) => c.name.toLowerCase().includes(prefix))
+        .map((c) => ({
           label:           `\\${c.name}`,
           filterText:      c.name,
           kind:            CIK.Function,
-          detail:          `user-defined (${c.argCount} arg${c.argCount !== 1 ? "s" : ""})`,
+          detail:          `${c.sourceLabel} (${c.argCount} arg${c.argCount !== 1 ? "s" : ""})`,
           insertText:      buildInsertText(c.name, c.argCount),
           insertTextRules: c.argCount > 0 ? CITR : 0,
           range,
-          sortText:        `0${c.name}`,  // sort user commands first
+          sortText:        c.name.toLowerCase().startsWith(prefix) ? `0${c.name}` : `2${c.name}`,
         }));
 
-      // Build curated command suggestions
       const curatedSuggestions = LATEX_COMMANDS
-        .filter((cmd: LatexCompletion) => cmd.filterText.toLowerCase().startsWith(prefix))
+        .filter((cmd: LatexCompletion) => cmd.filterText.toLowerCase().includes(prefix))
         .map((cmd: LatexCompletion, i: number) => ({
           label:           cmd.label,
           filterText:      cmd.filterText,
@@ -313,10 +476,76 @@ function registerProvidersOnce(monaco: any, getModel: () => any, getLsp: () => L
           insertText:      cmd.insertText,
           insertTextRules: cmd.insertText.includes("$") ? CITR : 0,
           range,
-          sortText:        cmd.sortText ?? `1${cmd.filterText}${String(i).padStart(4, "0")}`,
+          sortText:        cmd.filterText.toLowerCase().startsWith(prefix)
+            ? (cmd.sortText ?? `1${cmd.filterText}${String(i).padStart(4, "0")}`)
+            : `3${cmd.filterText}${String(i).padStart(4, "0")}`,
         }));
 
       return { suggestions: [...userSuggestions, ...curatedSuggestions] };
+    },
+  });
+
+  // ── BibTeX entry templates (@article, @inproceedings, @book, @misc) ───────
+  monaco.languages.registerCompletionItemProvider("bibtex", {
+    triggerCharacters: ["@"],
+    provideCompletionItems: (model: any, position: any) => {
+      const lineText = model.getLineContent(position.lineNumber);
+      const before = lineText.slice(0, position.column - 1);
+      const atIdx = before.lastIndexOf("@");
+      if (atIdx === -1) return { suggestions: [] };
+      const range = {
+        startLineNumber: position.lineNumber,
+        endLineNumber: position.lineNumber,
+        startColumn: atIdx + 1,
+        endColumn: position.column,
+      };
+      return {
+        suggestions: BIBTEX_SNIPPETS.map((s) => ({
+          label: s.label,
+          filterText: s.label,
+          kind: CIK.Snippet,
+          detail: s.detail,
+          insertText: s.insertText,
+          insertTextRules: CITR,
+          range,
+        })),
+      };
+    },
+  });
+
+  // ── Spellcheck Quick-Fix suggestions ──────────────────────────────────────
+  monaco.languages.registerCodeActionProvider("latex", {
+    provideCodeActions: (model: any, range: any) => {
+      const issues: SpellIssue[] = (window as any).__ooSpellIssues || [];
+      const actions: any[] = [];
+      for (const issue of issues) {
+        if (issue.line !== range.startLineNumber) continue;
+        if (range.endColumn < issue.startColumn || range.startColumn > issue.endColumn) continue;
+        for (const sug of issue.suggestions) {
+          actions.push({
+            title: `Change "${issue.word}" to "${sug}"`,
+            kind: "quickfix",
+            isPreferred: sug === issue.suggestions[0],
+            edit: {
+              edits: [
+                {
+                  resource: model.uri,
+                  textEdit: {
+                    range: {
+                      startLineNumber: issue.line,
+                      startColumn: issue.startColumn,
+                      endLineNumber: issue.line,
+                      endColumn: issue.endColumn,
+                    },
+                    text: sug,
+                  },
+                },
+              ],
+            },
+          });
+        }
+      }
+      return { actions, dispose: () => {} };
     },
   });
 
@@ -676,6 +905,27 @@ export default function Editor({
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const [lspStatus, setLspStatus] = useState<"connecting" | "connected" | "offline">("offline");
   const [editorInstance, setEditorInstance] = useState<any>(null);
+  const [prefs, setPrefs] = useState<EditorPreferences>(DEFAULT_EDITOR_PREFS);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [symbolsOpen, setSymbolsOpen] = useState(false);
+  const [tableModalOpen, setTableModalOpen] = useState(false);
+  const [activeMath, setActiveMath] = useState<{ tex: string; displayMode: boolean } | null>(null);
+  const [spellCount, setSpellCount] = useState<number>(0);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("oo-editor-prefs");
+      if (saved) setPrefs({ ...DEFAULT_EDITOR_PREFS, ...JSON.parse(saved) });
+    } catch {}
+  }, []);
+
+  const updatePrefs = useCallback((patch: Partial<EditorPreferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      try { localStorage.setItem("oo-editor-prefs", JSON.stringify(next)); } catch {}
+      return next;
+    });
+  }, []);
 
   const editorRef  = useRef<any>(null);
   const monacoRef  = useRef<any>(null);
@@ -720,6 +970,88 @@ export default function Editor({
       editorInstance.focus();
     } catch {}
   }, [jumpToLine, editorInstance]);
+
+  // Fetch cross-file labels, citations & assets for autocomplete whenever project opens/saves
+  useEffect(() => {
+    if (!project) {
+      if (typeof window !== "undefined") (window as any).__ooProjectSymbols = null;
+      return;
+    }
+    let active = true;
+    fetch(`/api/projects/${encodeURIComponent(project)}/symbols`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (active && data?.ok && typeof window !== "undefined") {
+          (window as any).__ooProjectSymbols = data;
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [project, filePath, saving]);
+
+  // Apply user editor preferences dynamically to Monaco instance
+  useEffect(() => {
+    if (!editorInstance) return;
+    const isMobileDevice = typeof window !== "undefined" && (window.innerWidth <= 768 || navigator.maxTouchPoints > 0);
+    editorInstance.updateOptions({
+      fontSize: isMobileDevice ? Math.min(prefs.fontSize, 14) : prefs.fontSize,
+      lineHeight: Math.round((isMobileDevice ? Math.min(prefs.fontSize, 14) : prefs.fontSize) * 1.65),
+      wordWrap: prefs.wordWrap,
+      tabSize: prefs.tabSize,
+      lineNumbers: prefs.lineNumbers,
+      minimap: { enabled: prefs.minimap },
+    });
+  }, [editorInstance, prefs]);
+
+  // Debounced LaTeX spellcheck diagnostics + Quick Fix state
+  useEffect(() => {
+    if (!editorInstance || !monacoRef.current || !project || !prefs.spellcheck || language !== "latex") {
+      if (editorInstance && monacoRef.current) {
+        const model = editorInstance.getModel();
+        if (model) monacoRef.current.editor.setModelMarkers(model, "spellcheck", []);
+      }
+      if (typeof window !== "undefined") (window as any).__ooSpellIssues = [];
+      setSpellCount(0);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(project)}/spellcheck`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: value }),
+        });
+        const data = await res.json();
+        if (cancelled || !data?.ok || !editorRef.current || !monacoRef.current) return;
+        const model = editorRef.current.getModel();
+        if (!model) return;
+
+        const issues: SpellIssue[] = Array.isArray(data.issues) ? data.issues : [];
+        if (typeof window !== "undefined") (window as any).__ooSpellIssues = issues;
+        setSpellCount(issues.length);
+
+        const markers = issues.map((iss) => ({
+          message: iss.suggestions.length
+            ? `Spelling: "${iss.word}" (try: ${iss.suggestions.slice(0, 3).join(", ")})`
+            : `Possible typo: "${iss.word}"`,
+          severity: monacoRef.current.MarkerSeverity.Info,
+          startLineNumber: iss.line,
+          startColumn: iss.startColumn,
+          endLineNumber: iss.line,
+          endColumn: iss.endColumn,
+          source: "spellcheck",
+        }));
+        monacoRef.current.editor.setModelMarkers(model, "spellcheck", markers);
+      } catch {}
+    }, 1100);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [editorInstance, project, language, value, prefs.spellcheck]);
 
   // ── TexLab connection for diagnostics ─────────────────────────────────────
   useEffect(() => {
@@ -1176,9 +1508,19 @@ export default function Editor({
       }
 
       const last = e.changes?.[e.changes.length - 1];
-      if (last?.text === "\\") {
+      if (last?.text === "\\" || last?.text === "{") {
         setTimeout(() => actualEditor.trigger("latex", "editor.action.triggerSuggest", {}), 50);
       }
+      const pos = actualEditor.getPosition();
+      if (pos) {
+        setActiveMath(extractMathAtCursor(newVal, pos.lineNumber, pos.column));
+      }
+    });
+
+    actualEditor.onDidChangeCursorPosition((ev: any) => {
+      const pos = ev?.position;
+      if (!pos) return;
+      setActiveMath(extractMathAtCursor(actualEditor.getValue(), pos.lineNumber, pos.column));
     });
 
     const applyTheme = () => monaco.editor.setTheme(getMonacoTheme());
@@ -1187,6 +1529,35 @@ export default function Editor({
     obs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
     themeObsRef.current = obs;
     actualEditor.onDidDispose(() => obs.disconnect());
+  }, []);
+
+  const insertSnippetAtCursor = useCallback((textToInsert: string) => {
+    const ed = editorRef.current;
+    if (!ed) return;
+    const sel = ed.getSelection();
+    if (!sel) return;
+    ed.executeEdits("latex-toolbar", [{ range: sel, text: textToInsert, forceMoveMarkers: true }]);
+    const updated = ed.getValue();
+    setValue(updated);
+    setDirty(true);
+    onContentChangeRef.current?.(updated);
+    ed.focus();
+  }, []);
+
+  const wrapSelectionWith = useCallback((before: string, after: string, placeholder = "text") => {
+    const ed = editorRef.current;
+    if (!ed) return;
+    const sel = ed.getSelection();
+    const model = ed.getModel();
+    if (!sel || !model) return;
+    const selected = model.getValueInRange(sel);
+    const wrapped = `${before}${selected || placeholder}${after}`;
+    ed.executeEdits("latex-toolbar-wrap", [{ range: sel, text: wrapped, forceMoveMarkers: true }]);
+    const updated = ed.getValue();
+    setValue(updated);
+    setDirty(true);
+    onContentChangeRef.current?.(updated);
+    ed.focus();
   }, []);
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -1245,11 +1616,100 @@ export default function Editor({
           {(language === "latex" || language === "bibtex") && lspDot}
           {dirty && <span className="chip chip-warn" style={{ fontSize: "0.75rem", flexShrink: 0 }}>unsaved</span>}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, position: "relative" }}>
           {pasteNotice && (
             <span style={{ fontSize: "0.72rem", color: pasteNotice.startsWith("Paste failed") ? "var(--ink-danger)" : "var(--ink-success)" }}>
               {pasteNotice}
             </span>
+          )}
+          {language === "latex" && (
+            <div style={{ display: "flex", alignItems: "center", gap: 2, position: "relative" }}>
+              <button type="button" className="btn-sm" title="Bold (\\textbf{})" style={{ padding: "2px 6px", fontWeight: 700, fontSize: "0.72rem" }} onClick={() => wrapSelectionWith("\\textbf{", "}", "bold")}>B</button>
+              <button type="button" className="btn-sm" title="Italic (\\textit{})" style={{ padding: "2px 6px", fontStyle: "italic", fontSize: "0.72rem" }} onClick={() => wrapSelectionWith("\\textit{", "}", "italic")}>I</button>
+              <button type="button" className="btn-sm" title="Inline Math ($...$)" style={{ padding: "2px 6px", fontSize: "0.72rem" }} onClick={() => wrapSelectionWith("$", "$", "x")}>$x$</button>
+              <button type="button" className="btn-sm" title="Section heading" style={{ padding: "2px 6px", fontSize: "0.72rem" }} onClick={() => wrapSelectionWith("\\section{", "}", "Section")}>§</button>
+              <button type="button" className="btn-sm" title="Insert / Import Table (CSV, Markdown)" style={{ padding: "2px 6px", fontSize: "0.72rem" }} onClick={() => setTableModalOpen(true)}>⊞</button>
+              <button type="button" className={`btn-sm ${symbolsOpen ? "btn-primary" : ""}`} title="Symbol Palette" style={{ padding: "2px 6px", fontSize: "0.72rem" }} onClick={() => { setSymbolsOpen((v) => !v); setPrefsOpen(false); }}>Ω</button>
+              {symbolsOpen && (
+                <SymbolPalettePopover
+                  onInsert={(tex) => {
+                    insertSnippetAtCursor(tex);
+                    setSymbolsOpen(false);
+                  }}
+                  onClose={() => setSymbolsOpen(false)}
+                />
+              )}
+              <button
+                type="button"
+                className={`btn-sm ${prefs.spellcheck ? "btn-primary" : ""}`}
+                title={prefs.spellcheck ? `Spellcheck ON (${spellCount} hints)` : "Spellcheck OFF"}
+                style={{ padding: "2px 6px", fontSize: "0.7rem" }}
+                onClick={() => updatePrefs({ spellcheck: !prefs.spellcheck })}
+              >
+                ABC✓{prefs.spellcheck && spellCount > 0 ? ` ${spellCount}` : ""}
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            className={`btn-sm ${prefsOpen ? "btn-primary" : ""}`}
+            title="Editor preferences (font, wrap, line numbers, math preview)"
+            style={{ padding: "2px 6px", fontSize: "0.72rem" }}
+            onClick={() => { setPrefsOpen((v) => !v); setSymbolsOpen(false); }}
+          >
+            ⚙
+          </button>
+          {prefsOpen && (
+            <div
+              style={{
+                position: "absolute",
+                top: "calc(100% + 4px)",
+                right: 0,
+                zIndex: 70,
+                width: 240,
+                background: "var(--surface-panel, #161b22)",
+                border: "1px solid var(--border-subtle, #30363d)",
+                borderRadius: 8,
+                padding: 10,
+                boxShadow: "0 12px 32px rgba(0,0,0,0.45)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                fontSize: "0.76rem",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontWeight: 700, color: "var(--quill-primary)" }}>Editor Preferences</span>
+                <button type="button" className="btn-sm" style={{ padding: "1px 5px", fontSize: "0.7rem" }} onClick={() => setPrefsOpen(false)}>✕</button>
+              </div>
+              <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>Font size ({prefs.fontSize}px)</span>
+                <input type="range" min={12} max={18} value={prefs.fontSize} onChange={(e) => updatePrefs({ fontSize: Number(e.target.value) })} style={{ width: 90 }} />
+              </label>
+              <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>Word wrap</span>
+                <input type="checkbox" checked={prefs.wordWrap === "on"} onChange={(e) => updatePrefs({ wordWrap: e.target.checked ? "on" : "off" })} />
+              </label>
+              <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>Relative lines</span>
+                <input type="checkbox" checked={prefs.lineNumbers === "relative"} onChange={(e) => updatePrefs({ lineNumbers: e.target.checked ? "relative" : "on" })} />
+              </label>
+              <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>Minimap</span>
+                <input type="checkbox" checked={prefs.minimap} onChange={(e) => updatePrefs({ minimap: e.target.checked })} />
+              </label>
+              <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>Live math preview</span>
+                <input type="checkbox" checked={prefs.mathPreview} onChange={(e) => updatePrefs({ mathPreview: e.target.checked })} />
+              </label>
+              <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>Tab size</span>
+                <select value={prefs.tabSize} onChange={(e) => updatePrefs({ tabSize: Number(e.target.value) })} style={{ background: "var(--surface-input, #0d1117)", color: "var(--quill)", border: "1px solid var(--border-subtle)", borderRadius: 4, padding: "1px 4px" }}>
+                  <option value={2}>2</option>
+                  <option value={4}>4</option>
+                </select>
+              </label>
+            </div>
           )}
           {onForwardSync && language === "latex" && (
             <button
@@ -1395,14 +1855,23 @@ export default function Editor({
               selectOnLineNumbers:        true,
               suggest: {
                 showSnippets:    true,
-                filterGraceful:  false,
+                filterGraceful:  true,
                 localityBonus:   true,
-                showWords:       false,
+                showWords:       true,
               },
             }}
           />
         )}
       </div>
+
+      {prefs.mathPreview && language === "latex" && <MathPreviewStrip formula={activeMath} />}
+
+      {tableModalOpen && (
+        <TableImporterModal
+          onInsert={insertSnippetAtCursor}
+          onClose={() => setTableModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

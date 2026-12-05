@@ -3,10 +3,15 @@
 import React, { useMemo, useState } from "react";
 
 interface OutlineEntry {
+  id: string;
   line: number;
   level: number;
   kind: "section" | "frame" | "figure" | "table" | "label" | "mermaid";
   label: string;
+}
+
+interface OutlineTreeNode extends OutlineEntry {
+  children: OutlineTreeNode[];
 }
 
 interface SearchMatch {
@@ -33,6 +38,7 @@ function parseDocumentOutline(content: string, filename: string | null): Outline
       const m = raw.trim().match(/^(subgraph\s+.+|flowchart\s+\S+|sequenceDiagram|classDiagram|erDiagram|stateDiagram(?:-v2)?)/);
       if (m) {
         entries.push({
+          id: `mmd-${idx + 1}`,
           line: idx + 1,
           level: m[1].startsWith("subgraph") ? 1 : 0,
           kind: "mermaid",
@@ -43,11 +49,13 @@ function parseDocumentOutline(content: string, filename: string | null): Outline
     return entries;
   }
 
+  let sectionDepth = 0;
+
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
     if (!trimmed || trimmed.startsWith("%")) continue;
 
-    const secMatch = trimmed.match(/^\\(part|chapter|section|subsection|subsubsection)\*?\{([^}]+)\}/);
+    const secMatch = trimmed.match(/^\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\{([^}]+)\}/);
     if (secMatch) {
       const depthMap: Record<string, number> = {
         part: 0,
@@ -55,19 +63,31 @@ function parseDocumentOutline(content: string, filename: string | null): Outline
         section: 0,
         subsection: 1,
         subsubsection: 2,
+        paragraph: 3,
       };
+      sectionDepth = depthMap[secMatch[1]] ?? 0;
       entries.push({
+        id: `sec-${i + 1}`,
         line: i + 1,
-        level: depthMap[secMatch[1]] ?? 0,
+        level: sectionDepth,
         kind: "section",
         label: secMatch[2],
       });
       continue;
     }
 
-    const frameMatch = trimmed.match(/^\\begin\{frame\}(?:\[[^\]]*\])?\{([^}]+)\}/) || trimmed.match(/^\\frametitle\{([^}]+)\}/);
+    const frameMatch =
+      trimmed.match(/^\\begin\{frame\}(?:\[[^\]]*\])?\{([^}]+)\}/) ||
+      trimmed.match(/^\\frametitle\{([^}]+)\}/);
     if (frameMatch) {
-      entries.push({ line: i + 1, level: 0, kind: "frame", label: `Slide: ${frameMatch[1]}` });
+      sectionDepth = 0;
+      entries.push({
+        id: `frm-${i + 1}`,
+        line: i + 1,
+        level: 0,
+        kind: "frame",
+        label: `Slide: ${frameMatch[1]}`,
+      });
       continue;
     }
 
@@ -82,8 +102,9 @@ function parseDocumentOutline(content: string, filename: string | null): Outline
         }
       }
       entries.push({
+        id: `flt-${i + 1}`,
         line: i + 1,
-        level: 1,
+        level: sectionDepth + 1,
         kind: figMatch[1] === "figure" ? "figure" : "table",
         label: caption,
       });
@@ -92,15 +113,234 @@ function parseDocumentOutline(content: string, filename: string | null): Outline
 
     const lblMatch = trimmed.match(/\\label\{([^}]+)\}/);
     if (lblMatch && !trimmed.includes("\\caption")) {
-      entries.push({ line: i + 1, level: 2, kind: "label", label: `#${lblMatch[1]}` });
+      entries.push({
+        id: `lbl-${i + 1}-${lblMatch[1]}`,
+        line: i + 1,
+        level: sectionDepth + 1,
+        kind: "label",
+        label: `#${lblMatch[1]}`,
+      });
     }
   }
 
   return entries;
 }
 
+function buildOutlineTree(entries: OutlineEntry[]): OutlineTreeNode[] {
+  const roots: OutlineTreeNode[] = [];
+  const stack: OutlineTreeNode[] = [];
+
+  for (const item of entries) {
+    const node: OutlineTreeNode = { ...item, children: [] };
+    while (stack.length > 0 && stack[stack.length - 1].level >= node.level) {
+      stack.pop();
+    }
+    if (stack.length === 0) {
+      roots.push(node);
+    } else {
+      stack[stack.length - 1].children.push(node);
+    }
+    stack.push(node);
+  }
+
+  return roots;
+}
+
+function OutlineNodeRow({
+  node,
+  ancestorsHaveMoreSiblings,
+  isLastSibling,
+  depth,
+  collapsed,
+  onToggleCollapse,
+  onJump,
+}: {
+  node: OutlineTreeNode;
+  ancestorsHaveMoreSiblings: boolean[];
+  isLastSibling: boolean;
+  depth: number;
+  collapsed: Set<string>;
+  onToggleCollapse: (id: string) => void;
+  onJump: (line: number) => void;
+}) {
+  const hasChildren = node.children.length > 0;
+  const isCollapsed = collapsed.has(node.id);
+
+  return (
+    <div>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "stretch",
+          minHeight: 24,
+          paddingRight: 6,
+          cursor: "pointer",
+          borderRadius: 4,
+        }}
+        className="outline-row-hover"
+        onClick={() => onJump(node.line)}
+        title={`${node.label} (line ${node.line})`}
+      >
+        {/* Vertical ancestor continuation lines (|) */}
+        {ancestorsHaveMoreSiblings.map((hasMore, idx) => (
+          <div
+            key={idx}
+            style={{
+              width: 14,
+              flexShrink: 0,
+              position: "relative",
+              display: "flex",
+              justifyContent: "center",
+            }}
+          >
+            {hasMore && (
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  left: 6,
+                  width: 1,
+                  background: "var(--rule-soft, #30363d)",
+                }}
+              />
+            )}
+          </div>
+        ))}
+
+        {/* Current branch connector (├──── or └────) */}
+        <div
+          style={{
+            width: depth === 0 ? 12 : 16,
+            flexShrink: 0,
+            position: "relative",
+          }}
+        >
+          {depth > 0 ? (
+            <>
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: isLastSibling ? "50%" : 0,
+                  left: 6,
+                  width: 1,
+                  background: "var(--rule-soft, #30363d)",
+                }}
+              />
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  top: "50%",
+                  left: 6,
+                  right: 1,
+                  height: 1,
+                  background: "var(--rule-soft, #30363d)",
+                }}
+              />
+            </>
+          ) : (
+            <span
+              aria-hidden="true"
+              style={{
+                position: "absolute",
+                top: "50%",
+                left: 2,
+                right: 2,
+                height: 1,
+                background: "var(--lamp, #c8a96e)",
+                opacity: 0.65,
+              }}
+            />
+          )}
+        </div>
+
+        {/* Collapse / expand chevron for nodes with children */}
+        {hasChildren ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleCollapse(node.id);
+            }}
+            title={isCollapsed ? "Expand branch" : "Collapse branch"}
+            style={{
+              width: 14,
+              border: "none",
+              background: "transparent",
+              color: "var(--quill-muted)",
+              fontSize: "0.62rem",
+              padding: 0,
+              cursor: "pointer",
+              flexShrink: 0,
+            }}
+          >
+            {isCollapsed ? "▸" : "▾"}
+          </button>
+        ) : (
+          <span style={{ width: 6, flexShrink: 0 }} />
+        )}
+
+        <div
+          style={{
+            flex: 1,
+            minWidth: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            padding: "2px 0",
+          }}
+        >
+          <span
+            style={{
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              fontSize: depth === 0 ? "0.78rem" : "0.74rem",
+              fontWeight: node.kind === "section" && depth === 0 ? 600 : 400,
+              color:
+                node.kind === "label"
+                  ? "var(--quill-muted)"
+                  : node.kind === "figure" || node.kind === "table"
+                    ? "#79c0ff"
+                    : "var(--quill)",
+            }}
+          >
+            {node.kind === "figure" ? "🖼 " : node.kind === "table" ? "⊞ " : node.kind === "frame" ? "▣ " : ""}
+            {node.label}
+          </span>
+          <span style={{ fontSize: "0.66rem", color: "var(--quill-tertiary)", fontFamily: "var(--font-mono)", flexShrink: 0 }}>
+            :{node.line}
+          </span>
+        </div>
+      </div>
+
+      {hasChildren && !isCollapsed && (
+        <div>
+          {node.children.map((child, idx) => (
+            <OutlineNodeRow
+              key={child.id}
+              node={child}
+              ancestorsHaveMoreSiblings={depth === 0 ? [] : [...ancestorsHaveMoreSiblings, !isLastSibling]}
+              isLastSibling={idx === node.children.length - 1}
+              depth={depth + 1}
+              collapsed={collapsed}
+              onToggleCollapse={onToggleCollapse}
+              onJump={onJump}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
- * Sidebar panel offering an instant LaTeX/Mermaid document outline and project-wide text/regex search.
+ * Sidebar panel offering an indented tree outline with connector lines and project-wide text/regex search.
  */
 export default function OutlineSearchPanel({
   project,
@@ -109,6 +349,7 @@ export default function OutlineSearchPanel({
   onJumpToLocation,
 }: OutlineSearchPanelProps) {
   const [subTab, setSubTab] = useState<"outline" | "search">("outline");
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const [isRegex, setIsRegex] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -118,6 +359,16 @@ export default function OutlineSearchPanel({
   const [totalMatches, setTotalMatches] = useState(0);
 
   const outline = useMemo(() => parseDocumentOutline(content, activeFile), [content, activeFile]);
+  const outlineTree = useMemo(() => buildOutlineTree(outline), [outline]);
+
+  const handleToggleCollapse = (id: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const runSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -188,43 +439,22 @@ export default function OutlineSearchPanel({
             <div style={{ padding: 12, fontSize: "0.78rem", color: "var(--quill-muted)" }}>
               Open a file to inspect its structure.
             </div>
-          ) : outline.length === 0 ? (
+          ) : outlineTree.length === 0 ? (
             <div style={{ padding: 12, fontSize: "0.78rem", color: "var(--quill-muted)" }}>
               No sections, frames, figures, or labels detected in {activeFile}.
             </div>
           ) : (
-            outline.map((item, idx) => (
-              <button
-                key={`${item.line}-${idx}`}
-                type="button"
-                onClick={() => activeFile && onJumpToLocation(activeFile, item.line)}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  width: "100%",
-                  textAlign: "left",
-                  padding: "4px 8px",
-                  paddingLeft: `${8 + item.level * 12}px`,
-                  border: "none",
-                  background: "transparent",
-                  color: item.kind === "label" ? "var(--quill-muted)" : "var(--quill)",
-                  fontSize: "0.77rem",
-                  borderRadius: 4,
-                  cursor: "pointer",
-                  gap: 6,
-                }}
-                className="outline-row-hover"
-                title={`${item.label} (line ${item.line})`}
-              >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {item.kind === "figure" ? "🖼 " : item.kind === "table" ? "⊞ " : item.kind === "frame" ? "▣ " : ""}
-                  {item.label}
-                </span>
-                <span style={{ fontSize: "0.68rem", color: "var(--quill-tertiary)", fontFamily: "var(--font-mono)" }}>
-                  :{item.line}
-                </span>
-              </button>
+            outlineTree.map((rootNode, idx) => (
+              <OutlineNodeRow
+                key={rootNode.id}
+                node={rootNode}
+                ancestorsHaveMoreSiblings={[]}
+                isLastSibling={idx === outlineTree.length - 1}
+                depth={0}
+                collapsed={collapsed}
+                onToggleCollapse={handleToggleCollapse}
+                onJump={(line) => activeFile && onJumpToLocation(activeFile, line)}
+              />
             ))
           )}
         </div>
