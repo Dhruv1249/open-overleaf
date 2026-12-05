@@ -8,8 +8,15 @@ import ProjectTree from "./ProjectTree";
 import Editor, { parseDiff } from "./Editor";
 import VersionHistory from "./VersionHistory";
 import CopilotDrawer from "./CopilotDrawer";
-import MobilePdfViewer from "./MobilePdfViewer";
+import PdfJsViewer, { type SynctexHighlightBox } from "./PdfJsViewer";
+import MermaidViewer from "./MermaidViewer";
+import OutlineSearchPanel from "./OutlineSearchPanel";
+import ProjectHistoryModal from "./ProjectHistoryModal";
 import BinaryFileViewer, { isImageFile, isPdfFile } from "./BinaryFileViewer";
+
+function isMermaidFile(path?: string | null): boolean {
+  return Boolean(path && /\.(mmd|mermaid)$/i.test(path));
+}
 
 // ── Google Drive icon (coloured SVG) ─────────────────────────────────────────────────────
 function DriveIcon({ color, size = 14 }: { color?: string; size?: number }) {
@@ -163,6 +170,10 @@ function PdfPanel({
   onClearCache,
   onDownload,
   onJumpToLocation,
+  highlightBox,
+  onInverseSynctex,
+  onShareProject,
+  onRunAudit,
   width,
   settings,
   settingsSaveState,
@@ -183,6 +194,10 @@ function PdfPanel({
   onClearCache: () => void;
   onDownload: () => void;
   onJumpToLocation: (file: string | undefined, line: number | undefined) => void;
+  highlightBox?: SynctexHighlightBox | null;
+  onInverseSynctex?: (page: number, x: number, y: number) => void;
+  onShareProject?: () => void;
+  onRunAudit?: () => void;
   width: number;
   settings: typeof DEFAULT_SETTINGS;
   settingsSaveState: SettingsSaveState;
@@ -203,19 +218,36 @@ function PdfPanel({
   const spinning = compileState === "syncing" || compileState === "compiling";
 
   const [settingsOpen, setSettingsOpen] = React.useState(false);
-  const [isMobile, setIsMobile] = React.useState(false);
+  const [darkModePdf, setDarkModePdf] = React.useState(false);
+  const [pdfViewerMode, setPdfViewerMode] = React.useState<"pdfjs" | "native">("pdfjs");
 
   React.useEffect(() => {
+    try {
+      const saved = localStorage.getItem("overleaf-pdf-viewer-mode");
+      if (saved === "native" || saved === "pdfjs") {
+        setPdfViewerMode(saved);
+      }
+    } catch {}
     const check = () => {
-      const isTouchMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-      const isNarrow = window.innerWidth <= 768;
-      setIsMobile(isTouchMobile || isNarrow);
       setSettingsOpen(window.innerWidth > 768);
     };
     check();
     window.addEventListener("resize", check);
     return () => window.removeEventListener("resize", check);
   }, []);
+
+  const handleSelectPdfViewer = React.useCallback((mode: "pdfjs" | "native") => {
+    setPdfViewerMode(mode);
+    try {
+      localStorage.setItem("overleaf-pdf-viewer-mode", mode);
+    } catch {}
+  }, []);
+
+  React.useEffect(() => {
+    if (highlightBox?.nonce) {
+      setPdfViewerMode("pdfjs");
+    }
+  }, [highlightBox?.nonce]);
 
   const [driveConnected, setDriveConnected] = React.useState(false);
   const [driveSyncing,   setDriveSyncing]   = React.useState(false);
@@ -429,10 +461,54 @@ function PdfPanel({
                   <div className="ctx-menu-item" onClick={() => { setCompileMenuOpen(false); runWordCount(); }}>
                     ∑ Word Count
                   </div>
+                  {onRunAudit && (
+                    <div className="ctx-menu-item" onClick={() => { setCompileMenuOpen(false); onRunAudit(); }}>
+                      ✓ Pre-flight Project Audit
+                    </div>
+                  )}
+                  {onShareProject && (
+                    <div className="ctx-menu-item" onClick={() => { setCompileMenuOpen(false); onShareProject(); }}>
+                      🔗 Create Read-Only Share Link
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           )}
+
+          {/* PDF Viewer switcher */}
+          <div
+            role="group"
+            aria-label="PDF viewer selector"
+            style={{
+              display: "inline-flex",
+              border: "1px solid var(--rule-soft)",
+              borderRadius: "var(--r-sm)",
+              overflow: "hidden",
+              flexShrink: 0,
+            }}
+          >
+            {(["pdfjs", "native"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => handleSelectPdfViewer(mode)}
+                title={mode === "pdfjs" ? "PDF.js canvas viewer (SyncTeX, dark invert, zoom)" : "Browser built-in PDF viewer (iframe, native find/select)"}
+                style={{
+                  padding: "5px 8px",
+                  fontSize: "0.72rem",
+                  fontFamily: "var(--font-ui)",
+                  fontWeight: 600,
+                  border: "none",
+                  cursor: "pointer",
+                  background: pdfViewerMode === mode ? "rgba(200,169,110,0.18)" : "transparent",
+                  color: pdfViewerMode === mode ? "var(--lamp)" : "var(--quill-muted)",
+                }}
+              >
+                {mode === "pdfjs" ? "PDF.js" : "Native"}
+              </button>
+            ))}
+          </div>
 
           {/* Logs toggle */}
           <button
@@ -574,10 +650,17 @@ function PdfPanel({
 
       {/* Main area: PDF or placeholder */}
       <div style={{ flex: 1, position: "relative", minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
-        {/* PDF viewer — canvas for mobile, native iframe for desktop */}
-        {pdfKey > 0 && pdfSrc ? (
-          isMobile && pdfRawUrl ? (
-            <MobilePdfViewer pdfUrl={pdfRawUrl} pdfKey={pdfKey} />
+        {/* PDF viewer — user choice between PDF.js (SyncTeX) and browser native iframe */}
+        {pdfKey > 0 && pdfRawUrl && pdfSrc ? (
+          pdfViewerMode === "pdfjs" ? (
+            <PdfJsViewer
+              pdfUrl={pdfRawUrl}
+              pdfKey={pdfKey}
+              highlightBox={highlightBox}
+              onDoubleClickPoint={onInverseSynctex}
+              darkModePdf={darkModePdf}
+              onToggleDarkModePdf={() => setDarkModePdf((v) => !v)}
+            />
           ) : (
             <iframe
               key={pdfKey}
@@ -850,6 +933,23 @@ function PdfPanel({
         </summary>
         <div className="compiler-settings-body">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span style={{ fontSize: "0.6875rem", fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--quill-muted)" }}>PDF Viewer</span>
+            <select
+              value={pdfViewerMode}
+              onChange={(e) => handleSelectPdfViewer(e.target.value as "pdfjs" | "native")}
+              style={{
+                background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
+                borderRadius: "var(--r-sm)", color: "var(--quill-secondary)",
+                fontSize: "0.75rem", fontFamily: "var(--font-mono)",
+                cursor: "pointer", outline: "none", padding: "2px 6px",
+              }}
+            >
+              <option value="pdfjs">PDF.js (SyncTeX)</option>
+              <option value="native">Browser Native</option>
+            </select>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span style={{ fontSize: "0.6875rem", fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--quill-muted)" }}>Engine</span>
             <select
               value={settings.engine}
@@ -1116,6 +1216,21 @@ export default function AppShell() {
   const [settingsSaveState, setSettingsSaveState] = useState<SettingsSaveState>("idle");
   const [treeRefreshNonce, setTreeRefreshNonce] = useState(0);
   const [projectFilesList, setProjectFilesList] = useState<string[]>([]);
+  const [railTab, setRailTab] = useState<"files" | "outline">("files");
+  const [openTabs, setOpenTabs] = useState<string[]>([]);
+  const [dirtyTabs, setDirtyTabs] = useState<Record<string, boolean>>({});
+  const [liveEditorValue, setLiveEditorValue] = useState("");
+  const [mermaidSplit, setMermaidSplit] = useState(true);
+  const [synctexHighlight, setSynctexHighlight] = useState<SynctexHighlightBox | null>(null);
+  const [showProjectHistory, setShowProjectHistory] = useState(false);
+  const [shareModal, setShareModal] = useState<{ loading: boolean; shareUrl?: string; rawPdfUrl?: string; mode?: string; error?: string } | null>(null);
+  const [auditModal, setAuditModal] = useState<{ loading: boolean; report?: any; error?: string } | null>(null);
+  const [citeModal, setCiteModal] = useState<{ open: boolean; identifier: string; loading: boolean; result?: any; error?: string }>({
+    open: false, identifier: "", loading: false,
+  });
+
+  const unsavedDraftsRef = useRef<Record<string, string>>({});
+  const savedContentsRef = useRef<Record<string, string>>({});
   const fileCacheRef = useRef<Record<string, string>>({});
   const settingsSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadedSettingsProjectRef = useRef<string | null>(null);
@@ -1567,6 +1682,18 @@ export default function AppShell() {
   // ── Content change (every keystroke) ─────────────────────────────────────
   const handleContentChange = useCallback((content: string) => {
     currentContent.current = content;
+    setLiveEditorValue(content);
+    const active = currentFile.current;
+    if (active) {
+      const saved = savedContentsRef.current[active];
+      const isDirty = saved !== undefined ? content !== saved : true;
+      if (isDirty) {
+        unsavedDraftsRef.current[active] = content;
+      } else {
+        delete unsavedDraftsRef.current[active];
+      }
+      setDirtyTabs((prev) => (prev[active] === isDirty ? prev : { ...prev, [active]: isDirty }));
+    }
     scheduleAutoCompile();
     // Auto-save debounce — use ref so we don't capture a stale handleSaveFile
     const secs = settingsRef.current.autoSaveSeconds;
@@ -1599,6 +1726,12 @@ export default function AppShell() {
     setProject(name);
     setSelectedFile(null);
     setFileContent("");
+    setLiveEditorValue("");
+    setOpenTabs([]);
+    setDirtyTabs({});
+    unsavedDraftsRef.current = {};
+    savedContentsRef.current = {};
+    setSynctexHighlight(null);
     setSaveState("idle");
     setPendingDiff(null);
     fetch(`/api/projects/${encodeURIComponent(name)}/sync-workspace`, { method: "POST" }).catch(() => {});
@@ -1613,26 +1746,39 @@ export default function AppShell() {
     if (pendingDiffRef.current && pendingDiffRef.current.filePath !== filePath) {
       setPendingDiff(null);
     }
+    setOpenTabs((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
     setSelectedFile(filePath);
-    setFileContent("");
-    currentContent.current = "";
     setMobileTab("editor");   // auto-navigate to editor on mobile
 
     if (isImageFile(filePath) || isPdfFile(filePath)) {
+      setFileContent("");
+      setLiveEditorValue("");
+      currentContent.current = "";
       setFileLoading(false);
       return;
     }
 
-    setFileLoading(true);
-
     const s = settingsRef.current;
     const isRootMode = s.compileTarget === "root" && !!s.rootFile;
-
-    // Only update mainFile if NOT locked to a root file
     if (filePath.endsWith(".tex") && !isRootMode) {
       setMainFile(filePath);
       currentMainFile.current = filePath;
     }
+
+    // Restore in-memory unsaved draft immediately if tab has pending local edits
+    const cachedDraft = unsavedDraftsRef.current[filePath];
+    if (cachedDraft !== undefined) {
+      setFileContent(cachedDraft);
+      setLiveEditorValue(cachedDraft);
+      currentContent.current = cachedDraft;
+      setFileLoading(false);
+      return;
+    }
+
+    setFileContent("");
+    setLiveEditorValue("");
+    currentContent.current = "";
+    setFileLoading(true);
 
     try {
       const res = await fetch(
@@ -1640,7 +1786,9 @@ export default function AppShell() {
       );
       const data = await res.json();
       const content = data.ok ? (data.content ?? "") : "";
+      savedContentsRef.current[filePath] = content;
       setFileContent(content);
+      setLiveEditorValue(content);
       currentContent.current = content;
 
       // Only trigger an initial compile if no PDF has ever been compiled yet
@@ -1655,6 +1803,30 @@ export default function AppShell() {
     }
   }, [project, compile, pdfKey]);
 
+  const handleCloseTab = useCallback((tabPath: string) => {
+    delete unsavedDraftsRef.current[tabPath];
+    setDirtyTabs((prev) => {
+      const copy = { ...prev };
+      delete copy[tabPath];
+      return copy;
+    });
+    setOpenTabs((prev) => {
+      const next = prev.filter((t) => t !== tabPath);
+      if (currentFile.current === tabPath) {
+        const idx = prev.indexOf(tabPath);
+        const fallback = next[Math.min(idx, next.length - 1)] || null;
+        if (fallback) {
+          setTimeout(() => handleSelectFile(fallback), 0);
+        } else {
+          setSelectedFile(null);
+          setFileContent("");
+          setLiveEditorValue("");
+        }
+      }
+      return next;
+    });
+  }, [handleSelectFile]);
+
   // ── Save ──────────────────────────────────────────────────────────────────
   const handleSaveFile = useCallback(async (newContent: string) => {
     if (!project || !selectedFile) return;
@@ -1668,7 +1840,11 @@ export default function AppShell() {
       });
       const data = await res.json();
       if (data.ok) {
+        savedContentsRef.current[selectedFile] = newContent;
+        delete unsavedDraftsRef.current[selectedFile];
+        setDirtyTabs((prev) => (prev[selectedFile] ? { ...prev, [selectedFile]: false } : prev));
         setFileContent(newContent);
+        setLiveEditorValue(newContent);
         setSaveState("saved");
         setTimeout(() => setSaveState("idle"), 2000);
       } else {
@@ -1794,6 +1970,98 @@ export default function AppShell() {
     setJumpToLine({ line: lineNum, nonce: Date.now() });
     setMobileTab("editor");
   }, [project, selectedFile, projectFilesList, handleSelectFile]);
+
+  const handleForwardSynctex = useCallback(async (line: number) => {
+    if (!project || !selectedFile) return;
+    const s = settingsRef.current;
+    const rawMain = (s.compileTarget === "root" && s.rootFile) ? s.rootFile : (mainFile || selectedFile);
+    const relMain = rawMain.startsWith(`${project}/`) ? rawMain.slice(project.length + 1) : rawMain;
+    try {
+      const url = `/api/projects/${encodeURIComponent(project)}/synctex?mode=forward&file=${encodeURIComponent(selectedFile)}&line=${line}&mainFile=${encodeURIComponent(relMain)}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (res.ok && data.ok && data.page) {
+        setSynctexHighlight({
+          page: data.page,
+          x: data.x ?? 0,
+          y: data.y ?? 0,
+          w: data.w ?? 100,
+          h: data.h ?? 14,
+          nonce: Date.now(),
+        });
+        setMobileTab("preview");
+      }
+    } catch {}
+  }, [project, selectedFile, mainFile]);
+
+  const handleInverseSynctex = useCallback(async (page: number, x: number, y: number) => {
+    if (!project) return;
+    const s = settingsRef.current;
+    const rawMain = (s.compileTarget === "root" && s.rootFile) ? s.rootFile : (mainFile || selectedFile || "main.tex");
+    const relMain = rawMain.startsWith(`${project}/`) ? rawMain.slice(project.length + 1) : rawMain;
+    try {
+      const url = `/api/projects/${encodeURIComponent(project)}/synctex?mode=inverse&page=${page}&x=${x}&y=${y}&mainFile=${encodeURIComponent(relMain)}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (res.ok && data.ok && data.line) {
+        await handleJumpToLocation(data.file, data.line);
+      }
+    } catch {}
+  }, [project, mainFile, selectedFile, handleJumpToLocation]);
+
+  const handleRunAudit = useCallback(async () => {
+    if (!project) return;
+    const s = settingsRef.current;
+    const rawMain = (s.compileTarget === "root" && s.rootFile) ? s.rootFile : (mainFile || "main.tex");
+    const relMain = rawMain.startsWith(`${project}/`) ? rawMain.slice(project.length + 1) : rawMain;
+    setAuditModal({ loading: true });
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/audit?mainFile=${encodeURIComponent(relMain)}`);
+      const data = await res.json();
+      setAuditModal({ loading: false, report: data });
+    } catch (err: any) {
+      setAuditModal({ loading: false, error: err.message });
+    }
+  }, [project, mainFile]);
+
+  const handleCreateShareLink = useCallback(async (mode: "project" | "pdf" = "project") => {
+    if (!project) return;
+    const s = settingsRef.current;
+    const rawMain = (s.compileTarget === "root" && s.rootFile) ? s.rootFile : (mainFile || "main.tex");
+    const relMain = rawMain.startsWith(`${project}/`) ? rawMain.slice(project.length + 1) : rawMain;
+    setShareModal({ loading: true, mode });
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/share`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, mainFile: relMain }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || "Failed to generate share link");
+      setShareModal({ loading: false, shareUrl: data.shareUrl, rawPdfUrl: data.rawPdfUrl, mode });
+    } catch (err: any) {
+      setShareModal({ loading: false, error: err.message, mode });
+    }
+  }, [project, mainFile]);
+
+  const handleFetchDoi = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!project || !citeModal.identifier.trim()) return;
+    setCiteModal((prev) => ({ ...prev, loading: true, error: undefined, result: undefined }));
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/bibtex`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier: citeModal.identifier.trim(), append: true }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || "Citation lookup failed");
+      setCiteModal((prev) => ({ ...prev, loading: false, result: data }));
+      setTreeRefreshNonce((n) => n + 1);
+    } catch (err: any) {
+      setCiteModal((prev) => ({ ...prev, loading: false, error: err.message }));
+    }
+  }, [project, citeModal.identifier]);
 
   const filename = selectedFile ? selectedFile.split("/").pop() : undefined;
 
@@ -1922,15 +2190,69 @@ export default function AppShell() {
                   </svg>
                 </button>
               </div>
-              <div className="panel-scroll" style={{ flex: 1, minHeight: 120 }}>
-                <ProjectTree
-                  project={project}
-                  selectedFile={selectedFile}
-                  onSelect={handleSelectFile}
-                  rootFile={compilerSettings.rootFile}
-                  onSetRootFile={(p) => handleSettingsChange({ ...compilerSettings, rootFile: p }, true)}
-                  refreshTrigger={treeRefreshNonce}
-                />
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "5px 8px",
+                  borderBottom: "1px solid var(--rule-faint)",
+                  background: "rgba(255,255,255,0.01)",
+                }}
+              >
+                <button
+                  type="button"
+                  className={`btn-sm ${railTab === "files" ? "btn-primary" : ""}`}
+                  style={{ flex: 1, fontSize: "0.72rem", padding: "3px 6px" }}
+                  onClick={() => setRailTab("files")}
+                >
+                  Files
+                </button>
+                <button
+                  type="button"
+                  className={`btn-sm ${railTab === "outline" ? "btn-primary" : ""}`}
+                  style={{ flex: 1, fontSize: "0.72rem", padding: "3px 6px" }}
+                  onClick={() => setRailTab("outline")}
+                >
+                  Outline
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Project Checkpoints & Redline Diff"
+                  onClick={() => setShowProjectHistory(true)}
+                  style={{ fontSize: "0.78rem", padding: "2px 6px" }}
+                >
+                  ◷
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Add Citation from DOI or arXiv ID"
+                  onClick={() => setCiteModal({ open: true, identifier: "", loading: false })}
+                  style={{ fontSize: "0.75rem", padding: "2px 6px" }}
+                >
+                  @
+                </button>
+              </div>
+              <div className="panel-scroll" style={{ flex: 1, minHeight: 120, display: "flex", flexDirection: "column" }}>
+                {railTab === "files" ? (
+                  <ProjectTree
+                    project={project}
+                    selectedFile={selectedFile}
+                    onSelect={handleSelectFile}
+                    rootFile={compilerSettings.rootFile}
+                    onSetRootFile={(p) => handleSettingsChange({ ...compilerSettings, rootFile: p }, true)}
+                    refreshTrigger={treeRefreshNonce}
+                  />
+                ) : (
+                  <OutlineSearchPanel
+                    project={project}
+                    activeFile={selectedFile}
+                    content={liveEditorValue}
+                    onJumpToLocation={handleJumpToLocation}
+                  />
+                )}
               </div>
 
               {showCopilot && (
@@ -2027,6 +2349,84 @@ export default function AppShell() {
 
         {/* ── Editor ── */}
         <main className="editor-panel" aria-label="Code editor" style={{ flex: 1, minWidth: 0 }}>
+          {project && openTabs.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 2,
+                padding: "0 6px",
+                height: 32,
+                background: "var(--surface-panel, #161b22)",
+                borderBottom: "1px solid var(--border-subtle, #2d333b)",
+                overflowX: "auto",
+                flexShrink: 0,
+              }}
+            >
+              {openTabs.map((tabPath) => {
+                const isActive = tabPath === selectedFile;
+                const isTabDirty = Boolean(dirtyTabs[tabPath]);
+                const shortName = tabPath.split("/").pop() || tabPath;
+                return (
+                  <div
+                    key={tabPath}
+                    onClick={() => handleSelectFile(tabPath)}
+                    title={tabPath}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      padding: "4px 9px",
+                      fontSize: "0.75rem",
+                      fontFamily: "var(--font-mono)",
+                      borderRadius: "4px 4px 0 0",
+                      background: isActive ? "var(--surface-canvas, #0d1117)" : "transparent",
+                      color: isActive ? "var(--quill-primary)" : "var(--quill-muted)",
+                      borderBottom: isActive ? "2px solid var(--lamp, #c8a96e)" : "2px solid transparent",
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span>{shortName}</span>
+                    {isTabDirty && (
+                      <span title="Unsaved changes" style={{ color: "var(--lamp, #c8a96e)", fontSize: "0.65rem" }}>●</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCloseTab(tabPath);
+                      }}
+                      title="Close tab"
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "inherit",
+                        opacity: 0.6,
+                        cursor: "pointer",
+                        padding: "0 2px",
+                        fontSize: "0.72rem",
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+              {selectedFile && isMermaidFile(selectedFile) && (
+                <button
+                  type="button"
+                  className={`btn-sm ${mermaidSplit ? "btn-primary" : ""}`}
+                  style={{ marginLeft: "auto", fontSize: "0.7rem", padding: "2px 8px", flexShrink: 0 }}
+                  onClick={() => setMermaidSplit((v) => !v)}
+                >
+                  {mermaidSplit ? "Hide Diagram" : "Show Diagram"}
+                </button>
+              )}
+            </div>
+          )}
+
           {fileLoading ? (
             <div className="editor-empty" style={{ flex: 1 }}>
               <span className="serif editor-empty-glyph loading-pulse" style={{ fontSize: "0.9375rem" }}>…</span>
@@ -2039,6 +2439,30 @@ export default function AppShell() {
                 project={project}
                 filePath={selectedFile}
               />
+            ) : isMermaidFile(selectedFile) && mermaidSplit ? (
+              <div style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 0 }}>
+                <div style={{ minWidth: 0, minHeight: 0, borderRight: "1px solid var(--border-subtle, #2d333b)" }}>
+                  <Editor
+                    key={`${selectedFile}-${editorRestoreKey}`}
+                    content={fileContent}
+                    onSave={handleSaveFile}
+                    onContentChange={handleContentChange}
+                    filename={filename}
+                    project={project ?? undefined}
+                    filePath={selectedFile ?? undefined}
+                    pendingDiff={pendingDiff}
+                    jumpToLine={jumpToLine}
+                  />
+                </div>
+                <div style={{ minWidth: 0, minHeight: 0, padding: 8, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+                  <MermaidViewer
+                    code={liveEditorValue}
+                    project={project ?? undefined}
+                    sourceFilePath={selectedFile}
+                    onAssetCreated={() => setTreeRefreshNonce((n) => n + 1)}
+                  />
+                </div>
+              </div>
             ) : (
               <Editor
                 key={`${selectedFile}-${editorRestoreKey}`}
@@ -2050,6 +2474,8 @@ export default function AppShell() {
                 filePath={selectedFile ?? undefined}
                 pendingDiff={pendingDiff}
                 jumpToLine={jumpToLine}
+                onForwardSync={handleForwardSynctex}
+                onAssetUploaded={() => setTreeRefreshNonce((n) => n + 1)}
                 onAcceptDiffHunk={handleAcceptDiffHunk}
                 onRejectDiffHunk={handleRejectDiffHunk}
                 onAcceptAllDiffs={handleAcceptAllDiffs}
@@ -2155,12 +2581,131 @@ export default function AppShell() {
           onClearCache={handleClearCache}
           onDownload={handleDownload}
           onJumpToLocation={handleJumpToLocation}
+          highlightBox={synctexHighlight}
+          onInverseSynctex={handleInverseSynctex}
+          onShareProject={() => handleCreateShareLink("project")}
+          onRunAudit={handleRunAudit}
           width={previewWidth}
           settings={compilerSettings}
           settingsSaveState={settingsSaveState}
           onSettingsChange={handleSettingsChange}
           isVisibleOnTablet={showTabletPreview}
         />
+
+        {showProjectHistory && project && (
+          <ProjectHistoryModal
+            project={project}
+            activeFile={selectedFile}
+            mainFile={mainFile || "main.tex"}
+            onClose={() => setShowProjectHistory(false)}
+            onRestored={() => {
+              setTreeRefreshNonce((n) => n + 1);
+              if (selectedFile) handleSelectFile(selectedFile);
+              setEditorRestoreKey((k) => k + 1);
+            }}
+          />
+        )}
+
+        {shareModal && project && (
+          <div style={{ position: "fixed", inset: 0, zIndex: 90, background: "rgba(0,0,0,0.6)", display: "grid", placeItems: "center", padding: 16 }} onClick={() => setShareModal(null)}>
+            <div style={{ width: "min(520px, 95vw)", background: "var(--surface-panel, #161b22)", border: "1px solid var(--border-subtle, #30363d)", borderRadius: 10, padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <h3 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>Read-Only Share Link — {project}</h3>
+              {shareModal.loading ? (
+                <p style={{ color: "var(--quill-muted)", fontSize: "0.85rem" }}>Generating signed link…</p>
+              ) : shareModal.error ? (
+                <p style={{ color: "#f87171", fontSize: "0.85rem" }}>{shareModal.error}</p>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button type="button" className={`btn-sm ${shareModal.mode === "project" ? "btn-primary" : ""}`} onClick={() => handleCreateShareLink("project")}>Source + PDF</button>
+                    <button type="button" className={`btn-sm ${shareModal.mode === "pdf" ? "btn-primary" : ""}`} onClick={() => handleCreateShareLink("pdf")}>PDF Only</button>
+                  </div>
+                  <input readOnly value={shareModal.shareUrl || ""} style={{ width: "100%", padding: "6px 8px", borderRadius: 6, background: "var(--surface-input, #0d1117)", border: "1px solid var(--border-subtle)", color: "var(--quill)", fontFamily: "var(--font-mono)", fontSize: "0.78rem", boxSizing: "border-box" }} />
+                  <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                    <button type="button" className="btn-sm btn-primary" onClick={() => navigator.clipboard.writeText(shareModal.shareUrl || "").catch(() => {})}>Copy URL</button>
+                    {shareModal.shareUrl && <a href={shareModal.shareUrl} target="_blank" rel="noreferrer" className="btn-sm" style={{ textDecoration: "none" }}>Open ↗</a>}
+                    <button type="button" className="btn-sm" onClick={() => setShareModal(null)}>Close</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {auditModal && project && (
+          <div style={{ position: "fixed", inset: 0, zIndex: 90, background: "rgba(0,0,0,0.6)", display: "grid", placeItems: "center", padding: 16 }} onClick={() => setAuditModal(null)}>
+            <div style={{ width: "min(620px, 95vw)", maxHeight: "82vh", overflowY: "auto", background: "var(--surface-panel, #161b22)", border: "1px solid var(--border-subtle, #30363d)", borderRadius: 10, padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                <h3 style={{ margin: 0, fontSize: "0.95rem" }}>Pre-flight Project Audit — {project}</h3>
+                <button type="button" className="btn-sm" onClick={() => setAuditModal(null)}>✕ Close</button>
+              </div>
+              {auditModal.loading ? (
+                <p style={{ color: "var(--quill-muted)", fontSize: "0.85rem" }}>Auditing LaTeX sources, references, and assets…</p>
+              ) : auditModal.error ? (
+                <p style={{ color: "#f87171", fontSize: "0.85rem" }}>{auditModal.error}</p>
+              ) : auditModal.report && (
+                <div style={{ fontSize: "0.82rem", display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ padding: "8px 10px", borderRadius: 6, background: auditModal.report.ok ? "rgba(46,160,67,0.14)" : "rgba(235,87,87,0.12)", color: auditModal.report.ok ? "#4ade80" : "#f87171" }}>
+                    {auditModal.report.summary}
+                  </div>
+                  <div>Labels: <strong>{auditModal.report.definedLabelsCount}</strong> · Bib keys: <strong>{auditModal.report.definedBibKeysCount}</strong> · Overfull boxes: <strong>{auditModal.report.overfullBoxCount}</strong></div>
+                  {auditModal.report.missingAssets?.length > 0 && (
+                    <div>
+                      <strong>Missing Assets / Inputs:</strong>
+                      <ul style={{ margin: "4px 0", paddingLeft: 18 }}>
+                        {auditModal.report.missingAssets.map((a: any, i: number) => (
+                          <li key={i}><code>{a.file}:{a.line}</code> ({a.kind}): <code>{a.target}</code></li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {auditModal.report.undefinedCitations?.length > 0 && (
+                    <div><strong>Undefined Citations:</strong> <code>{auditModal.report.undefinedCitations.join(", ")}</code></div>
+                  )}
+                  {auditModal.report.undefinedReferences?.length > 0 && (
+                    <div><strong>Undefined References:</strong> <code>{auditModal.report.undefinedReferences.join(", ")}</code></div>
+                  )}
+                  {auditModal.report.unusedBibKeys?.length > 0 && (
+                    <div><strong>Unused .bib Keys:</strong> <code>{auditModal.report.unusedBibKeys.join(", ")}</code></div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {citeModal.open && project && (
+          <div style={{ position: "fixed", inset: 0, zIndex: 90, background: "rgba(0,0,0,0.6)", display: "grid", placeItems: "center", padding: 16 }} onClick={() => setCiteModal({ open: false, identifier: "", loading: false })}>
+            <div style={{ width: "min(520px, 95vw)", background: "var(--surface-panel, #161b22)", border: "1px solid var(--border-subtle, #30363d)", borderRadius: 10, padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <h3 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>Add Citation from DOI or arXiv</h3>
+              <form onSubmit={handleFetchDoi} style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="10.1145/... or arXiv:2301.00001"
+                  value={citeModal.identifier}
+                  onChange={(e) => setCiteModal((p) => ({ ...p, identifier: e.target.value }))}
+                  style={{ flex: 1, padding: "6px 10px", borderRadius: 6, border: "1px solid var(--border-subtle)", background: "var(--surface-input, #0d1117)", color: "var(--quill)", fontSize: "0.82rem" }}
+                />
+                <button type="submit" className="btn-sm btn-primary" disabled={citeModal.loading}>
+                  {citeModal.loading ? "Fetching…" : "Add to .bib"}
+                </button>
+              </form>
+              {citeModal.error && <div style={{ color: "#f87171", fontSize: "0.8rem", marginBottom: 8 }}>{citeModal.error}</div>}
+              {citeModal.result && (
+                <div style={{ fontSize: "0.78rem", display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ color: "#4ade80" }}>
+                    {citeModal.result.added ? `Appended to ${citeModal.result.bibFile}` : `Already in ${citeModal.result.bibFile}`}: <code>{citeModal.result.citeCommand}</code>
+                    <button type="button" className="btn-sm" style={{ marginLeft: 8 }} onClick={() => navigator.clipboard.writeText(citeModal.result.citeCommand).catch(() => {})}>Copy \cite</button>
+                  </div>
+                  <pre style={{ margin: 0, padding: 10, borderRadius: 6, background: "#0d1117", border: "1px solid var(--border-subtle)", overflowX: "auto", maxHeight: 180 }}>
+                    {citeModal.result.bibtex}
+                  </pre>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* ── Version history overlay — covers full body for wide diff view ── */}
         {showHistory && selectedFile && project && (

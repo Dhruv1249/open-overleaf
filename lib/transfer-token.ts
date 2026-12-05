@@ -1,7 +1,14 @@
 import * as crypto from "crypto";
 import { getEffectiveMCPToken } from "./mcp-auth.ts";
 
-export type TransferAction = "upload" | "import-zip" | "export-zip" | "download-pdf" | "preview";
+export type TransferAction =
+  | "upload"
+  | "import-zip"
+  | "export-zip"
+  | "download-pdf"
+  | "preview"
+  | "share-pdf"
+  | "share-project";
 
 export interface TransferTicketPayload {
   project: string;
@@ -22,13 +29,14 @@ function getSigningSecret(): string {
 }
 
 /**
- * Signs a short-lived HMAC-SHA256 transfer ticket for out-of-band HTTP binary upload/download.
+ * Signs a short-lived HMAC-SHA256 transfer ticket for out-of-band binary transfers or read-only shares.
  */
 export function createTransferTicket(
   payload: Omit<TransferTicketPayload, "exp">,
   ttlSeconds = 600
 ): { ticket: string; expiresAt: number } {
-  const exp = Math.floor(Date.now() / 1000) + Math.max(30, Math.min(3600, ttlSeconds));
+  const maxTtl = payload.action === "share-pdf" || payload.action === "share-project" ? 30 * 86400 : 3600;
+  const exp = Math.floor(Date.now() / 1000) + Math.max(30, Math.min(maxTtl, ttlSeconds));
   const fullPayload: TransferTicketPayload = { ...payload, exp };
   const encoded = Buffer.from(JSON.stringify(fullPayload), "utf-8").toString("base64url");
   const signature = crypto

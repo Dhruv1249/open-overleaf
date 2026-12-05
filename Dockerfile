@@ -30,6 +30,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     python3-pygments \
     ghostscript \
     imagemagick \
+    librsvg2-bin \
     poppler-utils \
     tini \
     texlive-latex-base \

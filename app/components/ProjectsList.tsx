@@ -64,6 +64,23 @@ function TrashIcon() {
     </svg>
   );
 }
+function CloneIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="5" y="5" width="8.5" height="8.5" rx="1.2" />
+      <path d="M11 5V3.2A1.2 1.2 0 009.8 2H3.2A1.2 1.2 0 002 3.2v6.6A1.2 1.2 0 003.2 11H5" />
+    </svg>
+  );
+}
+
+const STARTER_TEMPLATE_OPTIONS = [
+  { id: "blank",   label: "Blank Document",          desc: "Minimal single main.tex" },
+  { id: "article", label: "Academic Article + Bib",  desc: "Modular sections/ + references.bib" },
+  { id: "ieee",    label: "IEEE Conference",         desc: "Two-column IEEEtran template" },
+  { id: "llncs",   label: "Springer LNCS",           desc: "LNCS conference paper layout" },
+  { id: "beamer",  label: "Beamer Slides",           desc: "16:9 presentation slides" },
+  { id: "resume",  label: "Academic CV / Resume",    desc: "Clean TeX CV layout (XeLaTeX)" },
+];
 
 function Modal({
   title, onClose, children,
@@ -101,11 +118,17 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
   const [activeProject,  setActiveProject]  = useState<string | null>(null);
   const [hoveredProject, setHoveredProject] = useState<string | null>(null);
 
-  const [showCreate,   setShowCreate]   = useState(false);
-  const [createName,   setCreateName]   = useState("");
-  const [createDesc,   setCreateDesc]   = useState("");
-  const [creating,     setCreating]     = useState(false);
-  const [createError,  setCreateError]  = useState<string | null>(null);
+  const [showCreate,     setShowCreate]     = useState(false);
+  const [createName,     setCreateName]     = useState("");
+  const [createDesc,     setCreateDesc]     = useState("");
+  const [createTemplate, setCreateTemplate] = useState("blank");
+  const [creating,       setCreating]       = useState(false);
+  const [createError,    setCreateError]    = useState<string | null>(null);
+
+  const [cloneSource, setCloneSource] = useState<string | null>(null);
+  const [cloneName,   setCloneName]   = useState("");
+  const [cloning,     setCloning]     = useState(false);
+  const [cloneError,  setCloneError]  = useState<string | null>(null);
 
   const [showImportZip, setShowImportZip] = useState(false);
   const [zipFile,       setZipFile]       = useState<File | null>(null);
@@ -159,24 +182,53 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
   }, [syncingGit, loadData]);
 
   const openCreate = () => {
-    setCreateName(""); setCreateDesc(""); setCreateError(null); setShowCreate(true);
+    setCreateName(""); setCreateDesc(""); setCreateTemplate("blank"); setCreateError(null); setShowCreate(true);
   };
   const submitCreate = useCallback(async () => {
     if (!createName.trim()) return;
     setCreating(true); setCreateError(null);
     try {
-      const res  = await fetch("/api/projects", {
+      const res  = await fetch("/api/projects/clone", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: createName.trim(), description: createDesc.trim() }),
+        body: JSON.stringify({
+          name: createName.trim(),
+          template: createTemplate,
+          description: createDesc.trim(),
+        }),
       });
       const data = await res.json();
       if (!data.ok) throw new Error(data.error || "Failed to create project");
       setShowCreate(false);
       loadData();
+      if (data.name) {
+        setActiveProject(data.name);
+        onSelect(data.name);
+      }
     } catch (e: any) { setCreateError(e.message); }
     finally { setCreating(false); }
-  }, [createName, createDesc, loadData]);
+  }, [createName, createDesc, createTemplate, loadData, onSelect]);
+
+  const submitClone = useCallback(async () => {
+    if (!cloneSource || !cloneName.trim()) return;
+    setCloning(true); setCloneError(null);
+    try {
+      const res = await fetch("/api/projects/clone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sourceProject: cloneSource, name: cloneName.trim() }),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "Failed to clone project");
+      setCloneSource(null);
+      loadData();
+      if (data.name) {
+        setActiveProject(data.name);
+        onSelect(data.name);
+      }
+    } catch (e: any) { setCloneError(e.message); }
+    finally { setCloning(false); }
+  }, [cloneSource, cloneName, loadData, onSelect]);
 
   const openImportZip = () => {
     setZipFile(null); setZipName(""); setZipDesc(""); setImportError(null); setShowImportZip(true);
@@ -332,7 +384,7 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
                 </div>
               </div>
 
-              {/* Hover actions: Download ZIP + Delete */}
+              {/* Hover actions: Duplicate + Download ZIP + Delete */}
               <div
                 style={{
                   position: "absolute", top: 10, right: 10,
@@ -342,6 +394,26 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
                   transition: "opacity 0.15s ease",
                 }}
               >
+                <button
+                  title={`Duplicate project "${p.name}"`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCloneError(null);
+                    setCloneSource(p.name);
+                    setCloneName(`${p.name}-copy`);
+                  }}
+                  style={{
+                    display: "flex", alignItems: "center", justifyContent: "center",
+                    width: 26, height: 26,
+                    background: "rgba(56,139,253,0.12)",
+                    border: "1px solid rgba(56,139,253,0.3)",
+                    borderRadius: "var(--r-sm)",
+                    color: "#79c0ff",
+                    cursor: "pointer",
+                  }}
+                >
+                  <CloneIcon />
+                </button>
                 <a
                   href={`/api/projects/${encodeURIComponent(p.name)}/export-zip?includePdf=1`}
                   download={`${p.name}.zip`}
@@ -431,6 +503,28 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
             </div>
             <div>
               <label style={{ display: "block", fontSize: "0.75rem", color: "var(--quill-tertiary)", marginBottom: 4 }}>
+                Starter Template
+              </label>
+              <select
+                value={createTemplate}
+                onChange={(e) => setCreateTemplate(e.target.value)}
+                style={{
+                  width: "100%", padding: "7px 10px",
+                  background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
+                  borderRadius: "var(--r-sm)", color: "var(--quill-primary)",
+                  fontSize: "0.85rem", fontFamily: "var(--font-ui)", outline: "none",
+                  boxSizing: "border-box",
+                }}
+              >
+                {STARTER_TEMPLATE_OPTIONS.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label} — {t.desc}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label style={{ display: "block", fontSize: "0.75rem", color: "var(--quill-tertiary)", marginBottom: 4 }}>
                 Description (optional)
               </label>
               <input
@@ -468,6 +562,47 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
               style={{ background: "var(--lamp-dim)", borderColor: "rgba(200,169,110,0.3)", color: "var(--lamp)" }}
             >
               {creating ? "Creating…" : "Create Project"}
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {cloneSource && (
+        <Modal title={`Duplicate "${cloneSource}"`} onClose={() => setCloneSource(null)}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div>
+              <label style={{ display: "block", fontSize: "0.75rem", color: "var(--quill-tertiary)", marginBottom: 4 }}>
+                New project name *
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={cloneName}
+                onChange={(e) => setCloneName(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") submitClone(); }}
+                style={{
+                  width: "100%", padding: "7px 10px",
+                  background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
+                  borderRadius: "var(--r-sm)", color: "var(--quill-primary)",
+                  fontSize: "0.875rem", fontFamily: "var(--font-mono)", outline: "none",
+                  boxSizing: "border-box",
+                }}
+              />
+            </div>
+            {cloneError && (
+              <div style={{ fontSize: "0.8125rem", color: "var(--ink-danger)", padding: "6px 8px", background: "var(--ink-danger-dim)", borderRadius: "var(--r-sm)" }}>
+                {cloneError}
+              </div>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 6, marginTop: 16, justifyContent: "flex-end" }}>
+            <button className="btn-sm btn-ghost" onClick={() => setCloneSource(null)}>Cancel</button>
+            <button
+              className="btn-sm btn-primary"
+              onClick={submitClone}
+              disabled={cloning || !cloneName.trim()}
+            >
+              {cloning ? "Duplicating…" : "Duplicate Project"}
             </button>
           </div>
         </Modal>
@@ -523,6 +658,28 @@ export default function ProjectsList({ onSelect }: { onSelect: (name: string) =>
                   boxSizing: "border-box",
                 }}
               />
+            </div>
+            <div>
+              <label style={{ display: "block", fontSize: "0.75rem", color: "var(--quill-tertiary)", marginBottom: 4 }}>
+                Starter Template
+              </label>
+              <select
+                value={createTemplate}
+                onChange={(e) => setCreateTemplate(e.target.value)}
+                style={{
+                  width: "100%", padding: "7px 10px",
+                  background: "var(--ctrl-bg)", border: "1px solid var(--ctrl-border)",
+                  borderRadius: "var(--r-sm)", color: "var(--quill-primary)",
+                  fontSize: "0.85rem", fontFamily: "var(--font-ui)", outline: "none",
+                  boxSizing: "border-box",
+                }}
+              >
+                {STARTER_TEMPLATE_OPTIONS.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label} — {t.desc}
+                  </option>
+                ))}
+              </select>
             </div>
             <div>
               <label style={{ display: "block", fontSize: "0.75rem", color: "var(--quill-tertiary)", marginBottom: 4 }}>

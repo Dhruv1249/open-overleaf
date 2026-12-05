@@ -131,6 +131,7 @@ export async function middleware(request: NextRequest) {
     pathname === "/api/auth/logout" ||
     pathname.startsWith("/api/mcp") ||
     pathname.startsWith("/api/transfer") ||
+    pathname.startsWith("/share/") ||
     pathname === "/api/webhooks/github";
 
   if (!authenticated) {

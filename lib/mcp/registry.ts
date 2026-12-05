@@ -4,6 +4,7 @@ import { previewToolDefinitions, handlePreviewTool } from "./tools/preview.ts";
 import { assetToolDefinitions, handleAssetTool } from "./tools/assets.ts";
 import { checkpointToolDefinitions, handleCheckpointTool } from "./tools/checkpoints.ts";
 import { envToolDefinitions, handleEnvTool } from "./tools/env.ts";
+import { academicToolDefinitions, handleAcademicTool } from "./tools/academic.ts";
 import type { ToolDefinition } from "./types.ts";
 
 export const allToolDefinitions: ToolDefinition[] = [
@@ -13,6 +14,7 @@ export const allToolDefinitions: ToolDefinition[] = [
   ...assetToolDefinitions,
   ...checkpointToolDefinitions,
   ...envToolDefinitions,
+  ...academicToolDefinitions,
 ];
 
 const toolHandlers: Record<string, (name: string, args: Record<string, any>) => Promise<any>> = {};
@@ -34,6 +36,9 @@ for (const tool of checkpointToolDefinitions) {
 }
 for (const tool of envToolDefinitions) {
   toolHandlers[tool.name] = handleEnvTool;
+}
+for (const tool of academicToolDefinitions) {
+  toolHandlers[tool.name] = handleAcademicTool;
 }
 
 export async function executeTool(name: string, args: Record<string, any>): Promise<any> {

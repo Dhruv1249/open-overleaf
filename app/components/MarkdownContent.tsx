@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import MermaidViewer from "./MermaidViewer";
 
 export interface MarkdownContentProps {
   content: string;
@@ -131,13 +132,24 @@ export default function MarkdownContent({ content, className }: MarkdownContentP
       if (lineIndex < lines.length) {
         lineIndex++;
       }
-      renderedBlocks.push(
-        <CodeBlockSnippet
-          key={`code-block-${lineIndex}`}
-          codeText={codeLines.join("\n")}
-          language={languageMatch}
-        />
-      );
+      const rawCode = codeLines.join("\n");
+      if (languageMatch.toLowerCase() === "mermaid") {
+        renderedBlocks.push(
+          <MermaidViewer
+            key={`mermaid-block-${lineIndex}`}
+            code={rawCode}
+            compact
+          />
+        );
+      } else {
+        renderedBlocks.push(
+          <CodeBlockSnippet
+            key={`code-block-${lineIndex}`}
+            codeText={rawCode}
+            language={languageMatch}
+          />
+        );
+      }
       continue;
     }
 

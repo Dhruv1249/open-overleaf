@@ -445,6 +445,46 @@ const functionDeclarations = [
         section: { type: "STRING", description: "Optional section filter: summary, skills, experiences, projects, education, contact" }
       }
     }
+  },
+  {
+    name: "fetch_doi_bibtex",
+    description: "Fetches a BibTeX entry from a DOI or arXiv identifier/URL and optionally appends it to references.bib.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        projectName: { type: "STRING", description: "Name of the LaTeX project" },
+        identifier: { type: "STRING", description: "DOI, doi.org URL, arXiv ID, or arxiv.org URL" },
+        bibFile: { type: "STRING", description: "Target .bib file (default: references.bib)" },
+        append: { type: "BOOLEAN", description: "Append entry to bibFile if key not already present (default: true)" }
+      },
+      required: ["projectName", "identifier"]
+    }
+  },
+  {
+    name: "audit_project",
+    description: "Audits a LaTeX project for missing images/inputs, undefined citations/labels, unused bib entries, and overfull boxes.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        projectName: { type: "STRING", description: "Name of the LaTeX project" },
+        mainFile: { type: "STRING", description: "Main .tex file (optional)" }
+      },
+      required: ["projectName"]
+    }
+  },
+  {
+    name: "clone_project",
+    description: "Creates a new project from a starter template (blank, article, ieee, llncs, beamer, resume) or clones an existing project.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        targetName: { type: "STRING", description: "Name of the new project" },
+        sourceProject: { type: "STRING", description: "Existing project to clone from" },
+        template: { type: "STRING", description: "Template ID: blank, article, ieee, llncs, beamer, or resume" },
+        description: { type: "STRING", description: "Optional description" }
+      },
+      required: ["targetName"]
+    }
   }
 ];
 
@@ -772,6 +812,9 @@ AVAILABLE MCP TOOLS:
 - get_project_pdf: Compiles (if needed) and fetches compiled PDF binary metadata + compilation logs.
 - get_project_preview_image: Compiles (if needed) and renders a PDF page to PNG with optional crop and direct file saving.
 - get_user_profile: Retrieves candidate background, experience bank, and verified skills.
+- fetch_doi_bibtex: Fetches formatted BibTeX from a DOI or arXiv ID/URL and appends it to references.bib.
+- audit_project: Runs static + log health checks (missing figures, undefined citations/refs, unused bib keys, overfull boxes).
+- clone_project: Creates a project from a starter template (blank, article, ieee, llncs, beamer, resume) or clones an existing project.
 
 CRITICAL GUIDELINES:
 1. Respond directly without calling any tools if the user is greeting you (e.g. "hello", "hi"), saying hello, asking a general question, or if the request does not require filesystem or compilation actions.

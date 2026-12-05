@@ -20,11 +20,12 @@ const EXT_COLORS: Record<string, string> = {
   gif:  "#4dbb5f", svg:  "#4dbb5f", cls:  "#c586c0",
   sty:  "#c586c0", md:   "#519aba", json: "#cbcb41",
   txt:  "#9cdcfe", toml: "#cbcb41", yaml: "#6abf69",
-  yml:  "#6abf69",
+  yml:  "#6abf69", mmd:  "#38bdf8", mermaid: "#38bdf8",
 };
 const EXT_LABELS: Record<string, string> = {
   tex: "TeX", bib: "bib", pdf: "pdf",
   cls: "cls", sty: "sty", md: "md", json: "{}", txt: "txt",
+  mmd: "mmd", mermaid: "mmd",
 };
 const IMAGE_EXTS = new Set(["png","jpg","jpeg","gif","svg"]);
 

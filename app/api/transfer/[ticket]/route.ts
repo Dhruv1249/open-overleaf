@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyTransferTicket } from "@/lib/transfer-token";
-import { commitPullAndPush, getRepoRoot, resolveSafeProjectPath, writeLocalFileBuffer } from "@/lib/git";
+import { commitPullAndPush, getRepoRoot, listFilesRecursively, resolveSafeProjectPath, writeLocalFileBuffer } from "@/lib/git";
 import { readProjectSettings } from "@/lib/project-settings";
 import { buildProjectZipBuffer, extractZipBuffer, normalizeExtractedZipEntries } from "@/lib/zip";
 import { isCompiledPdfStale } from "@/lib/pdf-cache";
-import { findBinaryPath } from "@/lib/latex-engine";
+import { detectAvailableEngines, findBinaryPath, resolveCompileEngine, syncProjectDirIncremental } from "@/lib/latex-engine";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import fs from "fs";
@@ -12,12 +12,65 @@ import path from "path";
 
 const execFileAsync = promisify(execFile);
 
+async function ensureCompiledPdfForShare(project: string, projectDir: string, mainFile: string, settings: ReturnType<typeof readProjectSettings>): Promise<string | null> {
+  const workDir = `/tmp/oo-compile/${project}`;
+  const pdfName = path.basename(mainFile).replace(/\.tex$/i, ".pdf");
+  const candidates = [
+    path.join(workDir, pdfName),
+    path.join(workDir, path.dirname(mainFile), pdfName),
+    path.join(projectDir, path.dirname(mainFile), pdfName),
+    path.join(projectDir, pdfName),
+  ];
+  const findPdf = () => candidates.find((p) => fs.existsSync(p)) || null;
+  let pdfPath = findPdf();
+  if (pdfPath && !isCompiledPdfStale(projectDir, pdfPath).stale) {
+    return pdfPath;
+  }
+
+  const engines = await detectAvailableEngines();
+  if (engines.length === 0) return pdfPath;
+
+  syncProjectDirIncremental(projectDir, workDir);
+  const mainAbs = path.resolve(workDir, mainFile);
+  if (!fs.existsSync(mainAbs)) return pdfPath;
+
+  const engine = resolveCompileEngine({
+    requestedEngine: settings?.engine || "auto",
+    projectSettings: settings,
+    projectDir: workDir,
+    mainFile,
+    availableEngines: engines,
+  });
+  const latexmkBin = await findBinaryPath("latexmk");
+  const compileCwd = path.dirname(mainAbs);
+  const mainBase = path.basename(mainFile);
+
+  try {
+    if (latexmkBin) {
+      const flag = engine === "xelatex" ? "-xelatex" : engine === "lualatex" ? "-lualatex" : "-pdf";
+      await execFileAsync(latexmkBin, [flag, "-interaction=nonstopmode", "-f", mainBase], {
+        cwd: compileCwd,
+        timeout: 60000,
+      }).catch(() => {});
+    } else {
+      const bin = (await findBinaryPath(engine)) || `/usr/bin/${engine}`;
+      await execFileAsync(bin, ["-interaction=nonstopmode", mainBase], { cwd: compileCwd, timeout: 45000 }).catch(() => {});
+    }
+  } catch {}
+
+  pdfPath = findPdf();
+  if (pdfPath && pdfPath !== path.join(workDir, pdfName)) {
+    try { fs.copyFileSync(pdfPath, path.join(workDir, pdfName)); } catch {}
+  }
+  return findPdf();
+}
+
 /**
  * Out-of-band binary transfer endpoint authenticated by short-lived HMAC transfer tickets.
- * Supports GET (export-zip, download-pdf, preview) and POST/PUT (upload, import-zip).
+ * Supports GET (export-zip, download-pdf, preview, share-pdf, share-project) and POST/PUT (upload, import-zip).
  */
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   ctx: { params: Promise<{ ticket: string }> }
 ) {
   const { ticket } = await ctx.params;
@@ -109,6 +162,73 @@ export async function GET(
       } finally {
         try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
       }
+    }
+
+    if (payload.action === "share-pdf" || (payload.action === "share-project" && new URL(req.url).searchParams.get("pdf") === "1")) {
+      if (!fs.existsSync(projectDir)) {
+        return NextResponse.json({ ok: false, error: "Shared project not found" }, { status: 404 });
+      }
+      const pdfPath = await ensureCompiledPdfForShare(payload.project, projectDir, mainFile, settings);
+      if (!pdfPath || !fs.existsSync(pdfPath)) {
+        return NextResponse.json({ ok: false, error: "Shared PDF is not available (compilation failed)" }, { status: 404 });
+      }
+      const pdfBytes = fs.readFileSync(pdfPath);
+      const pdfName = path.basename(mainFile).replace(/\.tex$/i, ".pdf");
+      return new NextResponse(new Uint8Array(pdfBytes), {
+        headers: {
+          "Content-Type": "application/pdf",
+          "Content-Length": String(pdfBytes.length),
+          "Content-Disposition": `inline; filename="${pdfName}"`,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if (payload.action === "share-project") {
+      if (!fs.existsSync(projectDir)) {
+        return NextResponse.json({ ok: false, error: "Shared project not found" }, { status: 404 });
+      }
+      const url = new URL(req.url);
+      const fileParam = url.searchParams.get("file");
+      if (fileParam) {
+        const absFile = resolveSafeProjectPath(payload.project, fileParam);
+        if (!fs.existsSync(absFile) || fs.statSync(absFile).isDirectory()) {
+          return NextResponse.json({ ok: false, error: "File not found" }, { status: 404 });
+        }
+        const buf = fs.readFileSync(absFile);
+        const ext = path.extname(fileParam).toLowerCase();
+        const isBinary = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".eps"].includes(ext) || buf.includes(0);
+        if (url.searchParams.get("raw") === "1") {
+          const mimeMap: Record<string, string> = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
+            ".pdf": "application/pdf",
+          };
+          return new NextResponse(new Uint8Array(buf), {
+            headers: {
+              "Content-Type": mimeMap[ext] || "application/octet-stream",
+              "Cache-Control": "no-store",
+            },
+          });
+        }
+        return NextResponse.json({
+          ok: true,
+          path: fileParam,
+          isBinary,
+          size: buf.length,
+          content: isBinary ? null : buf.toString("utf-8"),
+        });
+      }
+
+      const files = listFilesRecursively(projectDir, "");
+      return NextResponse.json({
+        ok: true,
+        project: payload.project,
+        mainFile,
+        description: settings?.description || "",
+        expiresAt: payload.exp,
+        files,
+      });
     }
 
     return NextResponse.json({ ok: false, error: "Ticket action does not support GET" }, { status: 405 });

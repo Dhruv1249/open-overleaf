@@ -16,7 +16,7 @@ function getLanguage(filename?: string): string {
   return ({
     tex: "latex", cls: "latex", sty: "latex", ltx: "latex",
     bib: "bibtex",
-    md: "markdown", markdown: "markdown",
+    md: "markdown", markdown: "markdown", mmd: "markdown", mermaid: "markdown",
     json: "json", yaml: "yaml", yml: "yaml",
     py: "python", js: "javascript", ts: "typescript",
     sh: "shell", txt: "plaintext",
@@ -646,6 +646,8 @@ type EditorProps = {
   filePath?: string;
   pendingDiff?: { original: string; modified: string } | null;
   jumpToLine?: { line: number; nonce: number } | null;
+  onForwardSync?: (line: number) => void;
+  onAssetUploaded?: (relPath: string) => void;
   onAcceptDiffHunk?: (committedContent: string, remainingModified: string) => void;
   onRejectDiffHunk?: (newEditorText: string) => void;
   onAcceptAllDiffs?: (acceptedContent: string) => void;
@@ -661,6 +663,8 @@ export default function Editor({
   filePath,
   pendingDiff,
   jumpToLine,
+  onForwardSync,
+  onAssetUploaded,
   onAcceptDiffHunk,
   onRejectDiffHunk,
   onAcceptAllDiffs,
@@ -669,6 +673,7 @@ export default function Editor({
   const [value, setValue] = useState(initial || "");
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const [lspStatus, setLspStatus] = useState<"connecting" | "connected" | "offline">("offline");
   const [editorInstance, setEditorInstance] = useState<any>(null);
 
@@ -683,12 +688,14 @@ export default function Editor({
   const initialRef = useRef(initial);
   const pendingDiffRef = useRef(pendingDiff);
   const onContentChangeRef = useRef(onContentChange);
+  const onAssetUploadedRef = useRef(onAssetUploaded);
   const filePathRef = useRef(filePath);
   const projectRef = useRef(project);
 
   useEffect(() => { initialRef.current = initial; }, [initial]);
   useEffect(() => { pendingDiffRef.current = pendingDiff; }, [pendingDiff]);
   useEffect(() => { onContentChangeRef.current = onContentChange; }, [onContentChange]);
+  useEffect(() => { onAssetUploadedRef.current = onAssetUploaded; }, [onAssetUploaded]);
   useEffect(() => { filePathRef.current = filePath; }, [filePath]);
   useEffect(() => { projectRef.current = project; }, [project]);
 
@@ -1067,16 +1074,71 @@ export default function Editor({
         touchCoordinates = null;
       };
 
+      const handlePasteImage = async (event: ClipboardEvent) => {
+        const items = event.clipboardData?.items;
+        const activeProj = projectRef.current;
+        if (!items || !activeProj) return;
+        const imageItem = Array.from(items).find((it) => it.type.startsWith("image/"));
+        if (!imageItem) return;
+        const blob = imageItem.getAsFile();
+        if (!blob) return;
+
+        event.preventDefault();
+        event.stopPropagation();
+
+        const ext = imageItem.type.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+        const fileName = `pasted-${Date.now()}.${ext}`;
+        const relTarget = `images/${fileName}`;
+        setPasteNotice(`Uploading ${fileName}…`);
+
+        try {
+          const form = new FormData();
+          form.append("targetDir", "images");
+          form.append("files", new File([blob], fileName, { type: imageItem.type }));
+
+          const res = await fetch(`/api/projects/${encodeURIComponent(activeProj)}/upload`, {
+            method: "POST",
+            body: form,
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            throw new Error(data.error || "Upload failed");
+          }
+
+          const selection = actualEditor.getSelection();
+          const snippet = `\n\\begin{figure}[htbp]\n  \\centering\n  \\includegraphics[width=0.85\\linewidth]{${relTarget}}\n  \\caption{Figure}\n\\end{figure}\n`;
+          if (selection) {
+            actualEditor.executeEdits("clipboard-image-paste", [{
+              range: selection,
+              text: snippet,
+              forceMoveMarkers: true,
+            }]);
+            const updatedVal = actualEditor.getValue();
+            setValue(updatedVal);
+            setDirty(true);
+            onContentChangeRef.current?.(updatedVal);
+          }
+          onAssetUploadedRef.current?.(relTarget);
+          setPasteNotice(`Inserted ${relTarget}`);
+          setTimeout(() => setPasteNotice(null), 2600);
+        } catch (err: any) {
+          setPasteNotice(`Paste failed: ${err.message}`);
+          setTimeout(() => setPasteNotice(null), 3200);
+        }
+      };
+
       editorDomNode.addEventListener("touchstart", handleTouchStart, { passive: true });
       editorDomNode.addEventListener("touchmove", handleTouchMove, { passive: true });
       editorDomNode.addEventListener("touchend", handleTouchEnd, { passive: true });
       editorDomNode.addEventListener("touchcancel", handleTouchEnd, { passive: true });
+      editorDomNode.addEventListener("paste", handlePasteImage as any, true);
 
       actualEditor.onDidDispose(() => {
         editorDomNode.removeEventListener("touchstart", handleTouchStart);
         editorDomNode.removeEventListener("touchmove", handleTouchMove);
         editorDomNode.removeEventListener("touchend", handleTouchEnd);
         editorDomNode.removeEventListener("touchcancel", handleTouchEnd);
+        editorDomNode.removeEventListener("paste", handlePasteImage as any, true);
       });
     }
 
@@ -1184,6 +1246,22 @@ export default function Editor({
           {dirty && <span className="chip chip-warn" style={{ fontSize: "0.75rem", flexShrink: 0 }}>unsaved</span>}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {pasteNotice && (
+            <span style={{ fontSize: "0.72rem", color: pasteNotice.startsWith("Paste failed") ? "var(--ink-danger)" : "var(--ink-success)" }}>
+              {pasteNotice}
+            </span>
+          )}
+          {onForwardSync && language === "latex" && (
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() => onForwardSync(editorRef.current?.getPosition()?.lineNumber || 1)}
+              title="Forward SyncTeX: jump from cursor line to PDF location"
+              style={{ fontSize: "0.72rem", padding: "2px 8px" }}
+            >
+              ⌖ To PDF
+            </button>
+          )}
           <span className="editor-shortcut-hint" style={{ fontSize: "0.75rem", color: "var(--quill-muted)", fontFamily: "var(--font-mono)" }}>⌘S</span>
           <button
             className={`btn-sm ${dirty ? "btn-primary" : ""}`}

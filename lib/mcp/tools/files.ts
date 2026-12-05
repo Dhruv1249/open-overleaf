@@ -7,6 +7,7 @@ import {
   commitPullAndPush,
   listLocalFilesRecursively,
 } from "../git.ts";
+import { searchInProjectDir } from "../../project-search.ts";
 import type { ToolDefinition } from "../types.ts";
 
 export const fileToolDefinitions: ToolDefinition[] = [
@@ -474,42 +475,16 @@ export async function handleFileTool(name: string, args: Record<string, any>): P
 
   if (name === "search_in_project") {
     const projectName = String(args?.projectName);
-    const searchQuery = String(args?.query);
+    const searchQuery = String(args?.query || "");
     const isRegex = Boolean(args?.isRegex);
     const caseSensitive = Boolean(args?.caseSensitive);
     const absoluteProjectDir = resolveSafePath(projectName, ".");
-
-    let compiledPattern: RegExp;
-    try {
-      compiledPattern = isRegex
-        ? new RegExp(searchQuery, caseSensitive ? "g" : "gi")
-        : new RegExp(searchQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "g" : "gi");
-    } catch (e: any) {
-      throw new Error(`Invalid search pattern: ${e.message}`);
-    }
-
-    const allProjectFiles = listLocalFilesRecursively(absoluteProjectDir, "");
-    const matchingResults: Array<{ file: string; line: number; text: string }> = [];
-
-    for (const fileEntry of allProjectFiles) {
-      if (fileEntry.isDirectory) continue;
-      const lower = fileEntry.name.toLowerCase();
-      if (!lower.endsWith(".tex") && !lower.endsWith(".bib") && !lower.endsWith(".cls") && !lower.endsWith(".sty") && !lower.endsWith(".md") && !lower.endsWith(".txt")) {
-        continue;
-      }
-      try {
-        const fullContent = fs.readFileSync(path.join(absoluteProjectDir, fileEntry.path), "utf-8");
-        const fileLines = fullContent.split("\n");
-        fileLines.forEach((lineText, zeroBasedIdx) => {
-          if (compiledPattern.test(lineText)) {
-            matchingResults.push({ file: fileEntry.path, line: zeroBasedIdx + 1, text: lineText.trim() });
-          }
-          compiledPattern.lastIndex = 0;
-        });
-      } catch {}
-    }
-
-    return { matches: matchingResults, totalMatches: matchingResults.length };
+    return searchInProjectDir({
+      projectDir: absoluteProjectDir,
+      query: searchQuery,
+      isRegex,
+      caseSensitive,
+    });
   }
 
   if (name === "validate_tex") {
