@@ -24,13 +24,13 @@ export const envToolDefinitions: ToolDefinition[] = [
   },
   {
     name: "get_user_profile",
-    description: "Retrieves professional experience, skills, education, projects, or publications stored in the user profile.",
+    description: "Retrieves candidate profile, experience bank, skills, education, projects, or Quick Fill form answers stored under profile/ (PROFILE.md, profile.json, quick_fill.json, profile_vars.tex). profile/profile.json and profile/quick_fill.json are 2-way synced with Job-cruiser DB; edit those two JSON files when updating candidate or Quick Fill data in Overleaf.",
     inputSchema: {
       type: "object",
       properties: {
         projectName: { type: "string", description: "Name of the target LaTeX project" },
         format: { type: "string", enum: ["markdown", "json", "latex"], description: "Desired output format (default: markdown)" },
-        section: { type: "string", enum: ["all", "summary", "skills", "experiences", "projects", "education", "contact", "links"], description: "Specific section to retrieve (default: all)" },
+        section: { type: "string", enum: ["all", "summary", "skills", "experiences", "projects", "education", "contact", "links", "quick_fill"], description: "Specific section to retrieve (default: all)" },
       },
     },
   },
@@ -243,6 +243,7 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
     const targetSection = String(args?.section || "all").toLowerCase();
 
     const jsonProfilePath = resolveSafePath(requestedProject, "profile/profile.json");
+    const quickFillPath = resolveSafePath(requestedProject, "profile/quick_fill.json");
     const markdownProfilePath = resolveSafePath(requestedProject, "profile/PROFILE.md");
     const markdownProfilePathLower = resolveSafePath(requestedProject, "profile/profile.md");
     const resolvedMarkdownPath = fs.existsSync(markdownProfilePath) ? markdownProfilePath : markdownProfilePathLower;
@@ -259,6 +260,15 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
       }
     }
 
+    let parsedQuickFill: any = null;
+    if (fs.existsSync(quickFillPath)) {
+      try {
+        parsedQuickFill = JSON.parse(fs.readFileSync(quickFillPath, "utf-8"));
+      } catch (quickFillParseError: any) {
+        console.warn(`[MCP Server] Failed parsing quick_fill.json: ${quickFillParseError.message}`);
+      }
+    }
+
     if (outputFormat === "latex") {
       if (!fs.existsSync(resolvedLatexPath)) {
         throw new Error(`Profile LaTeX variables not found in project '${requestedProject}' at 'profile/profile_vars.tex'. Ensure candidate profile has been synchronized from Job-cruiser backend (POST /api/overleaf/sync-profile).`);
@@ -271,9 +281,21 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
     }
 
     if (outputFormat === "json") {
+      if (targetSection === "quick_fill") {
+        if (!parsedQuickFill && !parsedCandidateProfile) {
+          throw new Error(`Quick Fill JSON not found in project '${requestedProject}' at 'profile/quick_fill.json'. Ensure candidate profile has been synchronized from Job-cruiser backend (POST /api/overleaf/sync-profile).`);
+        }
+        return {
+          projectName: requestedProject,
+          format: "json",
+          section: "quick_fill",
+          data: parsedQuickFill ?? parsedCandidateProfile?.custom_form_answers ?? {},
+        };
+      }
       if (!parsedCandidateProfile) {
         throw new Error(`Profile JSON not found in project '${requestedProject}' at 'profile/profile.json'. Ensure candidate profile has been synchronized from Job-cruiser backend (POST /api/overleaf/sync-profile).`);
       }
+      const effectiveQuickFill = parsedQuickFill ?? parsedCandidateProfile.custom_form_answers ?? {};
       if (targetSection !== "all") {
         const sectionDataMapping: Record<string, any> = {
           summary: parsedCandidateProfile.bio_summary || parsedCandidateProfile.summary || "",
@@ -281,6 +303,7 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
           experiences: parsedCandidateProfile.experiences || [],
           projects: parsedCandidateProfile.projects || [],
           education: parsedCandidateProfile.education || [],
+          quick_fill: effectiveQuickFill,
           contact: {
             name: parsedCandidateProfile.name,
             headline: parsedCandidateProfile.professional_headline,
@@ -307,7 +330,10 @@ export async function handleEnvTool(name: string, args: Record<string, any>): Pr
       return {
         projectName: requestedProject,
         format: "json",
-        profile: parsedCandidateProfile,
+        profile: {
+          ...parsedCandidateProfile,
+          custom_form_answers: effectiveQuickFill,
+        },
       };
     }
 

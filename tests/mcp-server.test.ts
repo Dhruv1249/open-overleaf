@@ -974,5 +974,54 @@ Go, PostgreSQL, Docker, Kubernetes, TypeScript
     assert.ok("xelatex" in parsedEnv.result.engines);
     assert.ok("lualatex" in parsedEnv.result.engines);
   });
+
+  test("get_user_profile returns quick_fill section from profile/quick_fill.json", async () => {
+    const profileDir = path.join(temporaryTestProjectsDirectory, "test-proj", "profile");
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(profileDir, "profile.json"),
+      JSON.stringify({ name: "Dhruv", custom_form_answers: { notice_period: "15 days" } }),
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(profileDir, "quick_fill.json"),
+      JSON.stringify({ notice_period: "Immediate", expected_salary: "30 LPA" }),
+      "utf-8",
+    );
+
+    const profileResponse = await fetch(`http://localhost:${testPortNumber}/api/mcp/tool`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${testAuthenticationToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        tool: "get_user_profile",
+        arguments: {
+          projectName: "test-proj",
+          format: "json",
+          section: "quick_fill",
+        },
+      }),
+    });
+
+    assert.strictEqual(profileResponse.status, 200);
+    const parsedProfile = await profileResponse.json();
+    assert.strictEqual(parsedProfile.success, true);
+    assert.strictEqual(parsedProfile.result.section, "quick_fill");
+    assert.strictEqual(parsedProfile.result.data.notice_period, "Immediate");
+    assert.strictEqual(parsedProfile.result.data.expected_salary, "30 LPA");
+  });
+
+  test("system_instructions prompt documents profile.json, quick_fill.json, and 2-way sync rules", async () => {
+    const { handleGetPrompt } = await import("../lib/mcp/prompts.ts");
+    const promptResult = handleGetPrompt("system_instructions", {});
+    const instructionText = String(promptResult.messages[0]?.content?.text || "");
+    assert.ok(instructionText.includes("profile/profile.json"));
+    assert.ok(instructionText.includes("profile/quick_fill.json"));
+    assert.ok(instructionText.includes("profile/PROFILE.md"));
+    assert.ok(instructionText.includes("profile/profile_vars.tex"));
+    assert.ok(instructionText.includes("quick_fill"));
+  });
 });
 

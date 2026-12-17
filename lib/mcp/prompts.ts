@@ -217,13 +217,16 @@ Begin by inspecting the compilation log or file lines now.`,
             text: `You are a principal technical recruiter and career coach. Review the candidate's experience bank in project "${project}"${targetRole ? ` against the target role of "${targetRole}"` : ""}.
 
 EXECUTION INSTRUCTIONS:
-1. Call get_user_profile(projectName="${project}", format="markdown") to retrieve the candidate experience bank.
-2. Evaluate:
+1. Call get_user_profile(projectName="${project}", format="markdown") to retrieve the candidate experience bank (and Quick Fill answers summary).
+2. Optionally call get_user_profile(projectName="${project}", format="json", section="quick_fill") to inspect structured Quick Fill form answers stored in profile/quick_fill.json.
+3. Evaluate:
    - Depth and breadth of Core Skills & Tech Stack.
    - Impact metrics and quantifiable results in Work Experience bullets (e.g. latency, throughput, scale, revenue).
    - Technical Projects complexity, live deployment status, and source code availability.
+   - Completeness of Quick Fill answers (work authorization, notice period, compensation) if reviewing application readiness.
    - Any skill or narrative gaps${targetRole ? ` when aiming for ${targetRole}` : ""}.
-3. Provide a structured, actionable critique with recommendations for bullet rephrasing and template optimization.
+4. Provide a structured, actionable critique with recommendations for bullet rephrasing, Quick Fill updates, and template optimization.
+   Note: When applying approved profile or Quick Fill edits directly in Open-Overleaf, edit profile/profile.json and/or profile/quick_fill.json so Job-cruiser 2-way sync persists them back to the database.
 
 Begin by calling get_user_profile now.`,
           },
@@ -257,7 +260,15 @@ CORE CAPABILITIES & RECOMMENDED TOOLS:
 6. Safe Refactors:
    - Call create_checkpoint(projectName, description) before making sweeping edits. Roll back anytime via rollback_to_checkpoint.
 7. Environment Query:
-   - Use get_compiler_environment(queryFont, checkPackage) to verify font and package availability on the host before importing new LaTeX packages.`,
+   - Use get_compiler_environment(queryFont, checkPackage) to verify font and package availability on the host before importing new LaTeX packages.
+8. Candidate Profile & Quick Fill (2-Way Synced with Job-cruiser):
+   - Always call get_user_profile(projectName, format="markdown"|"json"|"latex", section="all"|"summary"|"skills"|"experiences"|"projects"|"education"|"contact"|"links"|"quick_fill") before generating resumes/cover letters or answering application questions.
+   - Canonical writable files for 2-way sync back to Job-cruiser DB (newest edit wins on conflict):
+     * profile/profile.json — structured candidate profile JSON (bio, links, skills, experiences, projects, education, certifications, publications, open-source, and embedded custom_form_answers).
+     * profile/quick_fill.json — dedicated Quick Fill custom form answers JSON (work_authorization, visa_sponsorship, notice_period, expected_salary, current_salary, custom_fields, field_overrides, deleted_field_ids).
+   - Derived read-only views (regenerated on sync; do not treat as primary edit targets):
+     * profile/PROFILE.md — consolidated Markdown experience bank including "## Quick Fill & Application Answers".
+     * profile/profile_vars.tex — LaTeX macros (\\candidateName, \\candidateEmail, etc.).`,
           },
         },
       ],

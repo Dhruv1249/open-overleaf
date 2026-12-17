@@ -65,6 +65,16 @@ export function createMCPServer(): Server {
         prompts: {},
         resources: {},
       },
+      instructions: [
+        "Open-Overleaf LaTeX MCP Server (Job-cruiser Ecosystem).",
+        "Always call get_user_profile before drafting/tailoring resumes or cover letters.",
+        "Profile & Quick Fill files under {projectName}/profile/:",
+        "- profile/PROFILE.md: Human/LLM-readable candidate experience bank + Quick Fill summary (derived; regenerated on sync).",
+        "- profile/profile.json: Canonical 2-way synced candidate profile JSON (name, contact, links, summary, skills, experiences, projects, education, achievements, certifications, research_patents, open_source_contributions, and embedded custom_form_answers).",
+        "- profile/quick_fill.json: Canonical 2-way synced Quick Fill custom form answers JSON (work_authorization, visa_sponsorship, notice_period, expected_salary, current_salary, willing_to_relocate, custom_fields, field_overrides, deleted_field_ids).",
+        "- profile/profile_vars.tex: Derived LaTeX variable macros (\\candidateName, \\candidateEmail, etc.).",
+        "2-Way Sync Rules: Editing profile/profile.json or profile/quick_fill.json in Open-Overleaf syncs back to Job-cruiser DB on next auto-sync or GET /api/preferences / POST /api/overleaf/sync-profile (newest timestamp wins on conflict). Do not edit PROFILE.md or profile_vars.tex as source of truth; edit profile.json or quick_fill.json instead. Use get_user_profile(format='json', section='quick_fill') to inspect Quick Fill answers.",
+      ].join("\n"),
     }
   );
 
